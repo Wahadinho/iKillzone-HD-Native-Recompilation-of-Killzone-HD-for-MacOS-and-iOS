@@ -76,6 +76,12 @@ program and folder that build it. Until a release that calls itself playable
   point last (patch 1023), and a command whose data runs into an unwritten part waits for it instead of reading the
   wait as data (patch 2103). A 2-player session on Windows twice showed a broken HUD and pause menu after such a
   misread; long scripted matches never showed it, so these are precautions until it is seen in play again.
+- Split screen, most often on Windows: the HUD, the pause menu and the menus could break during a match. At the end of
+  each frame the game asks the graphics chip to call it back, and the callback, on the port's graphics interrupt
+  thread, could write a few commands into the same command buffer the game was writing at that moment. Neither knew of
+  the other, so commands were lost and some places were left holding old words, which the chip then read. The
+  callback now waits until the chip has passed the point it waits for, and so writes nothing there
+  (`port/kz1hd/native_ppu/psgl_label_wait.cpp`; `KZ_USER_HANDLER_WAIT=0` goes back to the old behaviour).
 - Menus with the mouse (#180): hovering skips greyed-out items and selects a submenu's item at once, so the
   highlight keeps up with the pointer and a click opens Extras > Trophies.
 - PC page with the mouse: after a Display Mode or Resolution change the selection stays on the row you were on. It
