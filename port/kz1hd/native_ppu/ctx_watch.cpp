@@ -33,6 +33,7 @@
  * function and thread, and the checks, every 30 s and at quit.
  */
 #include "native_ppu.h"
+#include "label_wait.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -51,10 +52,11 @@ const char* const kName[F_N] = { "func_003174B0 hole", "func_00355228 fence", "f
 const uint32_t kQSlot[F_N] = { 0x7CB0u, 0x78F0u, 0x78F0u, 0x7CB0u, 0x77E8u, 0x7CF0u };
 
 /* What a checked call wrote, where `current` was when it started. */
-enum { C_OK, C_NONE, C_HANDOUT, C_AFTER, C_BEFORE, C_BROKEN, C_N };
+enum { C_OK, C_NONE, C_HANDOUT, C_AFTER, C_BEFORE, C_BROKEN, C_MOVED, C_N };
 const char* const kCheck[C_N] = { "as written", "nothing written", "as written in the next block (a hand-out)",
                                   "as written, then `current` moved on past it by another writer",
-                                  "as written, after another writer's words", "NOT as written" };
+                                  "as written, after another writer's words", "NOT as written",
+                                  "nothing to write (its label reached), `current` moved by another writer" };
 
 bool on()
 {
@@ -74,6 +76,8 @@ std::atomic<uint64_t> g_calls[F_N][kThreads];
 std::atomic<uint64_t> g_check[F_N][C_N];
 std::atomic<uint64_t> g_wait_us[kThreads], g_wait_max[kThreads];
 std::atomic<uint64_t> g_wcheck[kThreads][C_N];                 /* the label wait's checks per thread */
+std::atomic<uint64_t> g_short[kThreads];                       /* label waits entered with the label short: they write */
+std::atomic<int> g_said_short{0};
 std::atomic<uint64_t> g_pre_us[kThreads], g_pre_max[kThreads], g_pre_n[kThreads], g_pre_late[kThreads];
 std::atomic<int> g_render{-1};                         /* the vertex upload's thread */
 std::atomic<uint64_t> g_inside{0};                     /* key inside the hole reserve, fence or wait; 0 none */
@@ -145,6 +149,9 @@ void summary(const char* when)
                 for (int c = 0; c < C_N && lw < (int)sizeof w - 80; c++)
                     if (const uint64_t k = g_wcheck[i][c].load())
                         lw += snprintf(w + lw, sizeof w - lw, "; %s %llu", kCheck[c], (unsigned long long)k);
+                if (g_short[i].load() && lw < (int)sizeof w - 80)
+                    lw += snprintf(w + lw, sizeof w - lw, "; entered with its label short (so it writes) %llu",
+                                   (unsigned long long)g_short[i].load());
                 if (g_pre_n[i].load() && lw < (int)sizeof w - 120)
                     snprintf(w + lw, sizeof w - lw, "; the fix waited for the label first %llu times (%.1f ms in all,"
                              " %.2f ms at most, 20 ms or more %llu)", (unsigned long long)g_pre_n[i].load(),
@@ -269,7 +276,7 @@ int check_packets(uint32_t cur0, uint32_t cur1, const uint32_t* hdr, int n, bool
 void report_check(int f, int c, int slot, ppu_context* ctx, uint32_t at, uint32_t cur0, uint32_t cur1)
 {
     g_check[f][c].fetch_add(1, std::memory_order_relaxed);
-    if (c == C_OK || c == C_NONE || c == C_HANDOUT) return;
+    if (c == C_OK || c == C_NONE || c == C_HANDOUT || c == C_MOVED) return;
     if (g_said_check.fetch_add(1) >= 32) return;
     const uint64_t key = g_key[slot].load();
     char a[200];
@@ -340,6 +347,12 @@ void func_00355334(ppu_context* ctx)
     const uint32_t cw = vm_read32(toc - kQSlot[F_WAIT]) + 0x1Cu, cur0 = vm_read32(cw);
     const uint64_t h0 = t_handouts, t0 = now_us();
     enter(key, F_WAIT);
+    /* func_00355334's own test, just before it runs: the cached value (*(TOC-0x78F4))[0], then the label at
+     * *(*(TOC-0x78F0)+0x10)+0xC00, against fence[+4]. Either reached: it returns writing nothing. */
+    const uint32_t fence = (uint32_t)ctx->gpr[3], want = vm_read32(fence + 4u);
+    const uint32_t cached = vm_read32(vm_read32(toc - 0x78F4u));
+    const uint32_t label = vm_read32(vm_read32(vm_read32(toc - 0x78F0u) + 0x10u) + 0xC00u);
+    const bool writes = !kz_label_reached(cached, want) && !kz_label_reached(label, want);
     func_00355334_lifted(ctx);
     leave(key);
     const uint64_t us = now_us() - t0;
@@ -348,8 +361,18 @@ void func_00355334(ppu_context* ctx)
     while (us > m && !g_wait_max[slot].compare_exchange_weak(m, us)) {}
     const uint32_t cur1 = vm_read32(cw);
     static const uint32_t hdr[4] = { 0x00041710u, 0x00041714u, 0x00041714u, 0x00041714u };
-    const int c = check_packets(cur0, cur1, hdr, 4, t_handouts != h0);
+    const int c = !writes ? (cur1 == cur0 ? C_NONE : C_MOVED) : check_packets(cur0, cur1, hdr, 4, t_handouts != h0);
     g_wcheck[slot][c].fetch_add(1, std::memory_order_relaxed);
+    if (writes) {
+        g_short[slot].fetch_add(1, std::memory_order_relaxed);
+        const int render = g_render.load(std::memory_order_relaxed);
+        if (render >= 0 && slot != render && g_said_short.fetch_add(1) < 32)
+            fprintf(stderr, "[kz-ctx] func_00355334 label wait on r13=0x%08X (guest thread 0x%llX, %s) entered with its"
+                            " label short (0x%08X, cached 0x%08X, fence 0x%08X), so it wrote: %s; current 0x%08X before,"
+                            " 0x%08X after, %.3f ms in it\n",
+                    (uint32_t)key, (unsigned long long)(key >> 32), guest_name(key >> 32), label, cached, want,
+                    kCheck[c], cur0, cur1, us / 1e3);
+    }
     report_check(F_WAIT, c, slot, ctx, c == C_AFTER ? cur0 : cur1 - 40u, cur0, cur1);
 }
 
