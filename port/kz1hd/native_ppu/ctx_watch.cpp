@@ -73,6 +73,8 @@ std::atomic<uint64_t> g_key[kThreads];                 /* (guest thread id << 32
 std::atomic<uint64_t> g_calls[F_N][kThreads];
 std::atomic<uint64_t> g_check[F_N][C_N];
 std::atomic<uint64_t> g_wait_us[kThreads], g_wait_max[kThreads];
+std::atomic<uint64_t> g_wcheck[kThreads][C_N];                 /* the label wait's checks per thread */
+std::atomic<uint64_t> g_pre_us[kThreads], g_pre_max[kThreads], g_pre_n[kThreads], g_pre_late[kThreads];
 std::atomic<int> g_render{-1};                         /* the vertex upload's thread */
 std::atomic<uint64_t> g_inside{0};                     /* key inside the hole reserve, fence or wait; 0 none */
 std::atomic<int> g_inside_fn{-1}, g_inside_host{-1};
@@ -136,10 +138,19 @@ void summary(const char* when)
             const uint64_t n = g_calls[f][i].load();
             if (!n) continue;
             const uint64_t key = g_key[i].load();
-            char w[96] = "";
-            if (f == F_WAIT)
-                snprintf(w, sizeof w, ", waited %.1f ms in all, %.2f ms at most", g_wait_us[i].load() / 1e3,
-                         g_wait_max[i].load() / 1e3);
+            char w[640] = "";
+            if (f == F_WAIT) {
+                int lw = snprintf(w, sizeof w, ", waited %.1f ms in all, %.2f ms at most", g_wait_us[i].load() / 1e3,
+                                  g_wait_max[i].load() / 1e3);
+                for (int c = 0; c < C_N && lw < (int)sizeof w - 80; c++)
+                    if (const uint64_t k = g_wcheck[i][c].load())
+                        lw += snprintf(w + lw, sizeof w - lw, "; %s %llu", kCheck[c], (unsigned long long)k);
+                if (g_pre_n[i].load() && lw < (int)sizeof w - 120)
+                    snprintf(w + lw, sizeof w - lw, "; the fix waited for the label first %llu times (%.1f ms in all,"
+                             " %.2f ms at most, 20 ms or more %llu)", (unsigned long long)g_pre_n[i].load(),
+                             g_pre_us[i].load() / 1e3, g_pre_max[i].load() / 1e3,
+                             (unsigned long long)g_pre_late[i].load());
+            }
             const int h = g_host_of[i].load();
             char hs[32];
             if (h > 0) snprintf(hs, sizeof hs, "host thread #%d", h - 1);
@@ -310,9 +321,21 @@ void func_00355228(ppu_context* ctx)
 
 void func_00355334(ppu_context* ctx)
 {
-    if (!on()) { func_00355334_lifted(ctx); return; }
+    if (!on()) { kz_user_handler_label_wait(ctx); func_00355334_lifted(ctx); return; }
     const int slot = note(ctx, F_WAIT);
     const uint64_t key = g_key[slot].load();
+    {   /* the fix (psgl_label_wait.cpp), timed */
+        const uint64_t p0 = now_us();
+        kz_user_handler_label_wait(ctx);
+        const uint64_t p = now_us() - p0;
+        if (p >= 20) {
+            g_pre_n[slot].fetch_add(1, std::memory_order_relaxed);
+            g_pre_us[slot].fetch_add(p, std::memory_order_relaxed);
+            if (p >= 20000) g_pre_late[slot].fetch_add(1, std::memory_order_relaxed);
+            uint64_t pm = g_pre_max[slot].load(std::memory_order_relaxed);
+            while (p > pm && !g_pre_max[slot].compare_exchange_weak(pm, p)) {}
+        }
+    }
     const uint32_t toc = (uint32_t)ctx->gpr[2];
     const uint32_t cw = vm_read32(toc - kQSlot[F_WAIT]) + 0x1Cu, cur0 = vm_read32(cw);
     const uint64_t h0 = t_handouts, t0 = now_us();
@@ -326,6 +349,7 @@ void func_00355334(ppu_context* ctx)
     const uint32_t cur1 = vm_read32(cw);
     static const uint32_t hdr[4] = { 0x00041710u, 0x00041714u, 0x00041714u, 0x00041714u };
     const int c = check_packets(cur0, cur1, hdr, 4, t_handouts != h0);
+    g_wcheck[slot][c].fetch_add(1, std::memory_order_relaxed);
     report_check(F_WAIT, c, slot, ctx, c == C_AFTER ? cur0 : cur1 - 40u, cur0, cur1);
 }
 

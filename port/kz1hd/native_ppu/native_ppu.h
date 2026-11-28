@@ -29,6 +29,8 @@ void kz_native_check(const char* name, const void* mine, const void* lifted, siz
 void kz_native_fallback(const char* name);
 /* Under KZ_NATIVE_VERIFY: counts a call that could not be compared (its inputs changed during the check). */
 void kz_native_skip(const char* name);
+/* psgl_label_wait.cpp: on the GCM user handler's thread, waits for the label before PSGL's label wait. */
+void kz_user_handler_label_wait(ppu_context* ctx);
 /* KZ_CTX_WATCH (ctx_watch.cpp): the vertex upload's guest thread. */
 void kz_ctx_note_vp(ppu_context* ctx);
 /* Prints every function's counts (at quit). */
