@@ -165,6 +165,7 @@ static void psgl_thread_check(const ppu_context* ctx)
 void func_00312218(ppu_context* ctx)
 {
     psgl_thread_check(ctx);
+    kz_ctx_note_vp(ctx);
     const uint32_t prog = (uint32_t)ctx->gpr[3];
     uint32_t lo, hi;
     if (__builtin_expect(!kz_native_verify, 1)) {

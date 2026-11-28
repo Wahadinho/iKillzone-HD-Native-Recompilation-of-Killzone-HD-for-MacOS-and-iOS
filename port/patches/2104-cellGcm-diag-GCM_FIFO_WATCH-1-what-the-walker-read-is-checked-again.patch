@@ -38,6 +38,9 @@ GCM_FIFO_WATCH=1 (off by default) asks four things of it:
   waits for get when the ring is full, is only counted); the last passes
   are printed at a bad word, with the copy of the words waiting there.
 And at a bad word the 24 bytes around it are read again for 200 ms.
+And the guest thread each flip import (_cellGcmSetFlipCommand, ...WithWait
+Label) runs on is printed the first time: those write into the title's
+context at `current` too.
 
 Reports: the first of a run, then a few in each 10 s window. Totals every
 10 s ("[fifo-watch] 10 s:" and "10 s walker:"). Test:
@@ -45,7 +48,7 @@ tools/test_gcm_fifo_watch.py (libs/video/tests/test_gcm_fifo_watch.c). Not
 for merge.
 ---
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index c2a9346..52e63f4 100644
+index c2a9346..a848bf6 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -2275,6 +2275,9 @@ static u32 gcm_ea2io_range(u32 ea, u32* room)
@@ -107,12 +110,28 @@ index c2a9346..52e63f4 100644
      /* The JUMP has to be in memory before `put` lets the walker reach it. */
      atomic_thread_fence(memory_order_release);
      vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_cur);      /* put: up to the JUMP */
+@@ -4991,6 +5001,7 @@ static int gcm_flips_ahead_of_cap(void* cap)
+ /* NID: 0x21397818 */
+ s32 _cellGcmSetFlipCommand(void* ctx, u32 bufferId)
+ {
++    gw_flip_thread("_cellGcmSetFlipCommand", (u32)(uintptr_t)ctx);   /* GCM_FIFO_WATCH */
+     /* PS3_GCM_MAX_QUEUED_FLIPS=<n> (default 2, 0 = unlimited): the guest waits
+      * here while n flips it queued have not been reached by the drain. The
+      * RSX shows one flip per vblank, and a title that does not wait for its
+@@ -5024,6 +5035,7 @@ s32 _cellGcmSetFlipCommandWithWaitLabel(void* ctx, u32 bufferId,
+                                         u32 labelIndex, u32 labelValue)
+ {
+     const u32 c = (u32)(uintptr_t)ctx;
++    gw_flip_thread("_cellGcmSetFlipCommandWithWaitLabel", c);   /* GCM_FIFO_WATCH */
+     if (c && labelIndex < CELL_GCM_MAX_LABEL_COUNT &&
+         bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && s_display_buffer_set[bufferId]) {
+         const int room = gcm_ctx_room(c, 16 + 8);
 diff --git a/libs/video/gcm_fifo_watch.h b/libs/video/gcm_fifo_watch.h
 new file mode 100644
-index 0000000..f0a0906
+index 0000000..28a24f3
 --- /dev/null
 +++ b/libs/video/gcm_fifo_watch.h
-@@ -0,0 +1,758 @@
+@@ -0,0 +1,779 @@
 +/*
 + * gcm_fifo_watch.h -- GCM_FIFO_WATCH=1 (diagnostic, off by default): what the
 + * FIFO walker read, compared with memory again after it read it, and at a bad
@@ -769,6 +788,27 @@ index 0000000..f0a0906
 +        s_gw_w_ticks = s_gw_w_ahead_sum = s_gw_w_gap_max = 0; s_gw_w_ahead_max = 0;
 +        s_gw_w_cmd = s_gw_w_hole = s_gw_w_reuse = s_gw_w_pend = 0;
 +    }
++}
++
++/* The guest thread that queues a flip through the import (_cellGcmSetFlipCommand,
++ * ...WithWaitLabel): those write into the title's context at `current` as
++ * well, so a thread other than the one building the frame would be a second
++ * writer. Printed the first time each guest thread does it, with a count. */
++static void gw_flip_thread(const char* which, u32 ctx)
++{
++    if (!GW_ON()) return;
++    extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++    const u32 r13 = g_active_ctx ? (u32)g_active_ctx->gpr[13] : 0u;
++    static u32 seen[8];
++    static unsigned long long calls[8];
++    static int ns;
++    for (int i = 0; i < ns; i++)
++        if (seen[i] == r13) { calls[i]++; return; }
++    if (ns >= 8) return;
++    seen[ns] = r13; calls[ns] = 1; ns++;
++    fprintf(stderr, "[fifo-watch] %s queues a flip on guest thread r13=%08X (lr=%08X), context %08X current %08X;"
++                    " %d guest threads have so far\n",
++            which, r13, g_active_ctx ? (u32)g_active_ctx->lr : 0u, ctx, ctx ? vm_read32(ctx + 8) : 0u, ns);
 +}
 +
 +/* An SPU stored [ea, ea + size) (after the store: what it wrote is in memory). */
