@@ -33,6 +33,15 @@
  * function and thread, and the checks, every 30 s and at quit. The two
  * callbacks the PSGL device calls from the flip and vblank handlers are
  * printed when first seen and when they change (note_callbacks).
+ *
+ * v5: a label wait that wrote is checked for its four packets with their
+ * arguments (all 0): contiguous where `current` was or ended, in order with
+ * another writer's packets between them ("intact but with another writer's
+ * between them", nothing lost), or one missing or an argument changed (NOT
+ * as written, with the words where `current` was). Each short entry says how
+ * long after the render thread's last frame-end fence it came, and
+ * KZ_CTX_FRAME_END_SLEEP_MS=n holds the render thread n ms after that fence
+ * (see from_frame_end), a stress with the timing of a natural short entry.
  */
 #include "native_ppu.h"
 #include "label_wait.h"
@@ -41,6 +50,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <thread>
 
 /* runtime/syscalls/sys_ppu_thread.c: slot tid-1 of the guest thread table, its name. */
 extern "C" int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name);
@@ -54,11 +64,12 @@ const char* const kName[F_N] = { "func_003174B0 hole", "func_00355228 fence", "f
 const uint32_t kQSlot[F_N] = { 0x7CB0u, 0x78F0u, 0x78F0u, 0x7CB0u, 0x77E8u, 0x7CF0u };
 
 /* What a checked call wrote, where `current` was when it started. */
-enum { C_OK, C_NONE, C_HANDOUT, C_AFTER, C_BEFORE, C_BROKEN, C_MOVED, C_N };
+enum { C_OK, C_NONE, C_HANDOUT, C_AFTER, C_BEFORE, C_BROKEN, C_MOVED, C_SPLIT, C_N };
 const char* const kCheck[C_N] = { "as written", "nothing written", "as written in the next block (a hand-out)",
                                   "as written, then `current` moved on past it by another writer",
                                   "as written, after another writer's words", "NOT as written",
-                                  "nothing to write (its label reached), `current` moved by another writer" };
+                                  "nothing to write (its label reached), `current` moved by another writer",
+                                  "as written, its packets in order and intact but with another writer's between them" };
 
 bool on()
 {
@@ -135,10 +146,39 @@ void callers(uint32_t sp, char* s, int n)
     }
 }
 
+/* v5: the fence the render thread writes at the end of each frame: func_001109E8 (which holds the title's
+ * lock S+8, S = *(0x8285A0), the lock the user handler's func_00110E74 takes) -> func_003210B8 -> here. Seen
+ * from the return addresses: lr, or the first two up the guest stack, inside func_001109E8 (to 0x00110CE0). */
+bool from_frame_end(ppu_context* ctx)
+{
+    auto in = [](uint32_t a) { return a >= 0x001109E8u && a < 0x00110CE0u; };
+    if (in((uint32_t)ctx->lr)) return true;
+    uint32_t sp = (uint32_t)ctx->gpr[1];
+    for (int k = 0; k < 2 && stack_ok(sp); k++) {
+        const uint32_t b = vm_read32(sp + 4u);
+        if (b <= sp || b - sp > 0x40000u || !stack_ok(b)) break;
+        if (in(vm_read32(b + 20u))) return true;
+        sp = b;
+    }
+    return false;
+}
+/* KZ_CTX_FRAME_END_SLEEP_MS=n (v5, a stress for an A/B, with KZ_CTX_WATCH; default 0, off): after the
+ * frame-end fence, still holding S+8, the render thread sleeps n ms. A user handler delivered meanwhile waits
+ * for S+8 and runs the moment the render thread lets it go, with the fence just written and not yet
+ * published, so its label is short and the render thread is writing its next packets: the timing of a
+ * natural short entry (the four incidents), made to happen at many frames. */
+int frame_end_sleep_ms()
+{
+    static const int v = getenv("KZ_CTX_FRAME_END_SLEEP_MS") ? atoi(getenv("KZ_CTX_FRAME_END_SLEEP_MS")) : 0;
+    return v > 0 && v <= 20 ? v : 0;
+}
+std::atomic<uint64_t> g_frame_end_us{0}, g_frame_ends{0}, g_short_after_fe[kThreads];
+
 void summary(const char* when)
 {
     fprintf(stderr, "[kz-ctx] %s: calls that started while another thread was inside the hole reserve, fence or label"
-                    " wait %llu\n", when, (unsigned long long)g_overlap.load());
+                    " wait %llu; frame-end fences %llu (each followed by a %d ms sleep)\n", when,
+            (unsigned long long)g_overlap.load(), (unsigned long long)g_frame_ends.load(), frame_end_sleep_ms());
     for (int f = 0; f < F_N; f++)
         for (int i = 0; i < kThreads; i++) {
             const uint64_t n = g_calls[f][i].load();
@@ -151,9 +191,10 @@ void summary(const char* when)
                 for (int c = 0; c < C_N && lw < (int)sizeof w - 80; c++)
                     if (const uint64_t k = g_wcheck[i][c].load())
                         lw += snprintf(w + lw, sizeof w - lw, "; %s %llu", kCheck[c], (unsigned long long)k);
-                if (g_short[i].load() && lw < (int)sizeof w - 80)
-                    lw += snprintf(w + lw, sizeof w - lw, "; entered with its label short (so it writes) %llu",
-                                   (unsigned long long)g_short[i].load());
+                if (g_short[i].load() && lw < (int)sizeof w - 120)
+                    lw += snprintf(w + lw, sizeof w - lw, "; entered with its label short (so it writes) %llu, %llu of"
+                                   " them within 2 ms of a frame-end fence", (unsigned long long)g_short[i].load(),
+                                   (unsigned long long)g_short_after_fe[i].load());
                 if (g_pre_n[i].load() && lw < (int)sizeof w - 120)
                     snprintf(w + lw, sizeof w - lw, "; the fix waited for the label first %llu times (%.1f ms in all,"
                              " %.2f ms at most, 20 ms or more %llu)", (unsigned long long)g_pre_n[i].load(),
@@ -311,10 +352,34 @@ int check_packets(uint32_t cur0, uint32_t cur1, const uint32_t* hdr, int n, bool
     return C_BROKEN;
 }
 
+/* v5: a label wait that wrote but is neither contiguous at cur1 nor at cur0: are its n packets (args 0) still
+ * all there, in order, between cur0 and cur1 with another writer's packets in between (interleaved, nothing
+ * lost), or is one missing or its argument changed (a word lost)? The offset of each header found from cur0
+ * goes to `where`. */
+int split_check(uint32_t cur0, uint32_t cur1, const uint32_t* hdr, int n, char* where, int wn)
+{
+    int lw = snprintf(where, (size_t)wn, " its packets from current:");
+    if (cur1 <= cur0 || cur1 - cur0 >= 0x10000u) { snprintf(where + lw, (size_t)(wn - lw), " not searched"); return C_BROKEN; }
+    uint32_t a = cur0;
+    bool intact = true;
+    for (int k = 0; k < n; k++) {
+        while (a + 8u <= cur1 && vm_read32(a) != hdr[k]) a += 4u;
+        if (a + 8u > cur1) {
+            if (lw < wn - 24) lw += snprintf(where + lw, (size_t)(wn - lw), " %08X missing", hdr[k]);
+            return C_BROKEN;
+        }
+        const uint32_t arg = vm_read32(a + 4u);
+        if (arg) intact = false;
+        if (lw < wn - 32) lw += snprintf(where + lw, (size_t)(wn - lw), " %08X at +0x%X arg %08X", hdr[k], a - cur0, arg);
+        a += 8u;
+    }
+    return intact ? C_SPLIT : C_BROKEN;
+}
+
 void report_check(int f, int c, int slot, ppu_context* ctx, uint32_t at, uint32_t cur0, uint32_t cur1)
 {
     g_check[f][c].fetch_add(1, std::memory_order_relaxed);
-    if (c == C_OK || c == C_NONE || c == C_HANDOUT || c == C_MOVED) return;
+    if (c == C_OK || c == C_NONE || c == C_HANDOUT || c == C_MOVED || c == C_SPLIT) return;
     if (g_said_check.fetch_add(1) >= 32) return;
     const uint64_t key = g_key[slot].load();
     char a[200];
@@ -357,8 +422,13 @@ void func_00355228(ppu_context* ctx)
     const uint64_t h0 = t_handouts;
     enter(key, F_FENCE);
     func_00355228_lifted(ctx);
-    leave(key);
     const uint32_t cur1 = vm_read32(cw);
+    if (from_frame_end(ctx)) {
+        g_frame_ends.fetch_add(1, std::memory_order_relaxed);
+        if (const int ms = frame_end_sleep_ms()) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        g_frame_end_us.store(now_us(), std::memory_order_relaxed);
+    }
+    leave(key);
     static const uint32_t hdr[2] = { 0x00041D6Cu, 0x00041D70u };
     const int c = check_packets(cur0, cur1, hdr, 2, t_handouts != h0);
     report_check(F_FENCE, c, slot, ctx, c == C_AFTER ? cur0 : cur1 - 24u, cur0, cur1);
@@ -399,19 +469,34 @@ void func_00355334(ppu_context* ctx)
     while (us > m && !g_wait_max[slot].compare_exchange_weak(m, us)) {}
     const uint32_t cur1 = vm_read32(cw);
     static const uint32_t hdr[4] = { 0x00041710u, 0x00041714u, 0x00041714u, 0x00041714u };
-    const int c = !writes ? (cur1 == cur0 ? C_NONE : C_MOVED) : check_packets(cur0, cur1, hdr, 4, t_handouts != h0);
+    int c = !writes ? (cur1 == cur0 ? C_NONE : C_MOVED) : check_packets(cur0, cur1, hdr, 4, t_handouts != h0);
+    char where[200] = "";
+    if (writes && (c == C_OK || c == C_BEFORE || c == C_HANDOUT || c == C_AFTER)) {
+        /* its four arguments are 0: one changed is a word of its lost under another writer's */
+        const uint32_t at = c == C_AFTER ? cur0 : cur1 - 32u;
+        for (uint32_t k = 0; k < 4; k++)
+            if (const uint32_t arg = vm_read32(at + 8u * k + 4u)) {
+                snprintf(where, sizeof where, " the argument of its packet %u (%08X at 0x%08X) is %08X, not 0", k,
+                         hdr[k], at + 8u * k, arg);
+                c = C_BROKEN;
+                break;
+            }
+    } else if (c == C_BROKEN) c = split_check(cur0, cur1, hdr, 4, where, sizeof where);
     g_wcheck[slot][c].fetch_add(1, std::memory_order_relaxed);
     if (writes) {
         g_short[slot].fetch_add(1, std::memory_order_relaxed);
+        const uint64_t fe = g_frame_end_us.load(std::memory_order_relaxed);
+        const double since_fe = fe && t0 >= fe ? (t0 - fe) / 1e3 : -1.0;
+        if (since_fe >= 0 && since_fe < 2.0) g_short_after_fe[slot].fetch_add(1, std::memory_order_relaxed);
         const int render = g_render.load(std::memory_order_relaxed);
         if (render >= 0 && slot != render && g_said_short.fetch_add(1) < 32)
             fprintf(stderr, "[kz-ctx] func_00355334 label wait on r13=0x%08X (guest thread 0x%llX, %s) entered with its"
-                            " label short (0x%08X, cached 0x%08X, fence 0x%08X), so it wrote: %s; current 0x%08X before,"
-                            " 0x%08X after, %.3f ms in it\n",
+                            " label short (0x%08X, cached 0x%08X, fence 0x%08X), %.3f ms after the render thread's last"
+                            " frame-end fence, so it wrote: %s; current 0x%08X before, 0x%08X after, %.3f ms in it;%s\n",
                     (uint32_t)key, (unsigned long long)(key >> 32), guest_name(key >> 32), label, cached, want,
-                    kCheck[c], cur0, cur1, us / 1e3);
+                    since_fe, kCheck[c], cur0, cur1, us / 1e3, where);
     }
-    report_check(F_WAIT, c, slot, ctx, c == C_AFTER ? cur0 : cur1 - 40u, cur0, cur1);
+    report_check(F_WAIT, c, slot, ctx, c == C_AFTER || c == C_BROKEN ? cur0 : cur1 - 40u, cur0, cur1);
 }
 
 void func_003173F0(ppu_context* ctx)
