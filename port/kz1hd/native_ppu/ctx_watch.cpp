@@ -30,7 +30,9 @@
  * where `current` was, and whether `current` moved by more than the call
  * wrote (another writer at the same time). A call of one of these three that
  * starts while another thread is inside one of them is reported. Counts per
- * function and thread, and the checks, every 30 s and at quit.
+ * function and thread, and the checks, every 30 s and at quit. The two
+ * callbacks the PSGL device calls from the flip and vblank handlers are
+ * printed when first seen and when they change (note_callbacks).
  */
 #include "native_ppu.h"
 #include "label_wait.h"
@@ -192,10 +194,46 @@ void every_30s()
     if (nx) summary("30 s");
 }
 
+/* v4: the PSGL device's two run-time callbacks. The flip handler (code 0x00360D28) calls the function whose
+ * descriptor sits at dev+0x238, the vblank handler (code 0x00360DC4) the one at dev+0x44+0x1F8 = dev+0x23C,
+ * dev = *(*(TOC-0x7834)); both run at 60 Hz on the runtime's interrupt thread, and the title stores both at run
+ * time, so the EBOOT alone does not name them. Each descriptor (and the code and TOC it holds) is printed the
+ * first time and whenever one changes, so the code they reach can be checked for writes into the command
+ * buffer. The word at dev+0x44 is printed too, in case the vblank one is read through it. */
+bool mapped(uint32_t a)
+{
+    return stack_ok(a) && stack_ok(a + 0x240u);
+}
+void note_callbacks(uint32_t toc)
+{
+    static std::atomic<uint64_t> last{~0ull};
+    static std::atomic<int> said{0}, said_odd{0};
+    const uint32_t p = vm_read32(toc - 0x7834u);
+    const uint32_t dev = mapped(p) ? vm_read32(p) : 0u;
+    if (!dev || !mapped(dev)) {
+        if (dev && !said_odd.exchange(1))
+            fprintf(stderr, "[kz-ctx] PSGL device at 0x%08X (through 0x%08X) is outside main memory: callbacks not read\n",
+                    dev, p);
+        return;
+    }
+    const uint32_t fl = vm_read32(dev + 0x238u), vb = vm_read32(dev + 0x23Cu), w44 = vm_read32(dev + 0x44u);
+    const uint64_t now = ((uint64_t)fl << 32) | vb;
+    uint64_t was = last.load(std::memory_order_relaxed);
+    if (now == was || !last.compare_exchange_strong(was, now)) return;
+    if (said.fetch_add(1) >= 16) return;
+    auto word = [](uint32_t opd, uint32_t k) { return opd && mapped(opd) ? vm_read32(opd + k) : 0u; };
+    const uint32_t w44v = w44 && mapped(w44) && mapped(w44 + 0x200u) ? vm_read32(w44 + 0x1F8u) : 0u;
+    fprintf(stderr, "[kz-ctx] PSGL device 0x%08X: flip callback (dev+0x238) descriptor 0x%08X, code 0x%08X, toc 0x%08X;"
+                    " vblank callback (dev+0x23C) descriptor 0x%08X, code 0x%08X, toc 0x%08X; word at dev+0x44 0x%08X"
+                    " (+0x1F8 through it 0x%08X)\n",
+            dev, fl, word(fl, 0), word(fl, 4), vb, word(vb, 0), word(vb, 4), w44, w44v);
+}
+
 /* A call of function f: counts, the first sight of (function, thread), the
  * first calls on a thread other than the vertex upload's. Returns the slot. */
 int note(ppu_context* ctx, int f)
 {
+    note_callbacks((uint32_t)ctx->gpr[2]);
     const uint32_t r13 = (uint32_t)ctx->gpr[13];
     const uint64_t tid = ctx->thread_id, key = (tid << 32) | r13;
     const int i = slot_of(key);
