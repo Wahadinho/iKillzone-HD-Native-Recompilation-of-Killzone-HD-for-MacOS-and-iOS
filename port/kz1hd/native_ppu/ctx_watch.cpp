@@ -7,25 +7,40 @@
  * three times: one straight run of stores that loads `current` again before
  * each packet), and in one of them the park of a hole sits 8 bytes past the
  * line it names. A single thread cannot do either: both need a second writer
- * that moves `current` between two of the first one's loads.
+ * that moves `current` between two of the first one's loads. The first run
+ * with this watch (fz1) saw the label wait below also run on a second guest
+ * thread, r13=0x10F07000, through the same call site and into the render
+ * thread's context. 0x10F07000 is the TP the runtime gives every callback it
+ * runs into guest code (ppu_guest_call), so the name of the thread and the
+ * return addresses up its stack are printed now.
  *
  * Wrapped here, each calling its lifted body:
  *   func_003174B0  the SPU-hole reserve (r3 words, r4 the hole's EA out): one
- *                  128-byte line, a park (JUMP to itself) and 31 NOPs. Checked
- *                  after: the line holds exactly that, `current` is past it.
+ *                  128-byte line, a park (JUMP to itself) and 31 NOPs.
  *   func_00355228  the fence (a back-end label write, 0x1D6C + 0x1D70).
- *                  Checked after: the 16 bytes behind `current` are it.
  *   func_00355334  the label wait that emits the invalidate (0x1710 + 0x1714 x3).
  *   func_003173F0  the reserve when the block is nearly full.
  *   func_00364D20  the block hand-out (it waits for get).
- * Each (function, guest thread) pair is printed the first time it is seen, and
- * a call that starts while another thread is inside one of the first two is
- * reported. Counts per function and thread at quit.
+ * A thread is its guest r13 with the runtime's guest thread id (a callback
+ * takes the id of the guest thread whose host thread runs it; a host-only
+ * thread gets 0x7FFFxxxx). Each (function, thread) is printed the first time,
+ * with the thread's name, a host thread number and the callers; on a thread
+ * other than the vertex upload's, the first 8 calls of each are. After the
+ * hole reserve, the fence and the label wait, what the call wrote is checked
+ * where `current` was, and whether `current` moved by more than the call
+ * wrote (another writer at the same time). A call of one of these three that
+ * starts while another thread is inside one of them is reported. Counts per
+ * function and thread, and the checks, every 30 s and at quit.
  */
 #include "native_ppu.h"
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
+
+/* runtime/syscalls/sys_ppu_thread.c: slot tid-1 of the guest thread table, its name. */
+extern "C" int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name);
 
 namespace {
 
@@ -35,80 +50,224 @@ const char* const kName[F_N] = { "func_003174B0 hole", "func_00355228 fence", "f
 /* The TOC slot each one reads its PSGL context from (`current` at +0x1C). */
 const uint32_t kQSlot[F_N] = { 0x7CB0u, 0x78F0u, 0x78F0u, 0x7CB0u, 0x77E8u, 0x7CF0u };
 
+/* What a checked call wrote, where `current` was when it started. */
+enum { C_OK, C_NONE, C_HANDOUT, C_AFTER, C_BEFORE, C_BROKEN, C_N };
+const char* const kCheck[C_N] = { "as written", "nothing written", "as written in the next block (a hand-out)",
+                                  "as written, then `current` moved on past it by another writer",
+                                  "as written, after another writer's words", "NOT as written" };
+
 bool on()
 {
     static const bool v = getenv("KZ_CTX_WATCH") && atoi(getenv("KZ_CTX_WATCH"));
     return v;
 }
 
-constexpr int kThreads = 16;
-std::atomic<uint32_t> g_tid[kThreads];                 /* guest r13 of each thread seen */
-std::atomic<uint64_t> g_calls[F_N][kThreads];
-std::atomic<uint32_t> g_inside{0};                     /* r13 inside the hole reserve or the fence, 0 none */
-std::atomic<int> g_inside_fn{-1};
-std::atomic<uint64_t> g_overlap{0}, g_bad_hole{0}, g_bad_fence{0};
-std::atomic<int> g_said{0};
+uint64_t now_us()
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
-int slot_of(uint32_t r13)
+constexpr int kThreads = 16;
+std::atomic<uint64_t> g_key[kThreads];                 /* (guest thread id << 32) | r13, 0 free */
+std::atomic<uint64_t> g_calls[F_N][kThreads];
+std::atomic<uint64_t> g_check[F_N][C_N];
+std::atomic<uint64_t> g_wait_us[kThreads], g_wait_max[kThreads];
+std::atomic<int> g_render{-1};                         /* the vertex upload's thread */
+std::atomic<uint64_t> g_inside{0};                     /* key inside the hole reserve, fence or wait; 0 none */
+std::atomic<int> g_inside_fn{-1}, g_inside_host{-1};
+std::atomic<int> g_host_of[kThreads];                 /* host thread number + 1, -1 several, 0 none yet */
+std::atomic<uint64_t> g_overlap{0}, g_t0{0};
+std::atomic<int> g_said{0}, g_said_other{0}, g_said_check{0};
+std::atomic<int> g_hosts{0};
+thread_local int t_host = -1;
+thread_local uint64_t t_handouts = 0, t_notes = 0;
+
+int slot_of(uint64_t key)
 {
     for (int i = 0; i < kThreads; i++) {
-        uint32_t t = g_tid[i].load(std::memory_order_relaxed);
-        if (t == r13) return i;
-        if (!t && g_tid[i].compare_exchange_strong(t, r13)) return i;
-        if (t == r13) return i;
+        uint64_t t = g_key[i].load(std::memory_order_relaxed);
+        if (t == key) return i;
+        if (!t && g_key[i].compare_exchange_strong(t, key)) return i;
+        if (t == key) return i;
     }
     return kThreads - 1;
 }
 
-void at_quit()
+const char* guest_name(uint64_t tid)
 {
-    if (!on()) return;
-    fprintf(stderr, "[kz-ctx] at quit: threads inside the hole reserve or fence at once %llu, holes not as reserved"
-                    " %llu, fences not where written %llu\n",
-            (unsigned long long)g_overlap.load(), (unsigned long long)g_bad_hole.load(),
-            (unsigned long long)g_bad_fence.load());
+    if (tid == 1) return "main";
+    if (tid >= 2 && tid < 0x10000u) {
+        unsigned t = 0, c = 0;
+        const char* n = nullptr;
+        if (ppu_prof_snapshot((int)tid - 1, &t, &c, &n) && n && *n) return n;
+        return "?";
+    }
+    return tid >= 0x7FFF0000u ? "host-only" : "?";
+}
+
+/* Guest memory that is always committed: main memory and the stack region. */
+bool stack_ok(uint32_t a)
+{
+    return (a >= 0x00010000u && a < 0x10010000u - 32u) || (a >= 0xD0000000u && a < 0xE0000000u - 32u);
+}
+
+/* The return addresses up the guest stack from sp: each frame's back chain is
+ * the doubleword at 0(sp) (its low word at +4), and the LR a function saved
+ * sits at 16 in its caller's frame (the low word at +20). */
+void callers(uint32_t sp, char* s, int n)
+{
+    int l = 0;
+    s[0] = 0;
+    for (int k = 0; k < 10 && stack_ok(sp) && l < n - 12; k++) {
+        const uint32_t b = vm_read32(sp + 4u);
+        if (b <= sp || b - sp > 0x40000u || !stack_ok(b)) break;
+        l += snprintf(s + l, (size_t)(n - l), " %08X", vm_read32(b + 20u));
+        sp = b;
+    }
+}
+
+void summary(const char* when)
+{
+    fprintf(stderr, "[kz-ctx] %s: calls that started while another thread was inside the hole reserve, fence or label"
+                    " wait %llu\n", when, (unsigned long long)g_overlap.load());
     for (int f = 0; f < F_N; f++)
         for (int i = 0; i < kThreads; i++) {
             const uint64_t n = g_calls[f][i].load();
-            if (n) fprintf(stderr, "[kz-ctx]   %s on r13=0x%08X: %llu calls\n", kName[f], g_tid[i].load(),
-                           (unsigned long long)n);
+            if (!n) continue;
+            const uint64_t key = g_key[i].load();
+            char w[96] = "";
+            if (f == F_WAIT)
+                snprintf(w, sizeof w, ", waited %.1f ms in all, %.2f ms at most", g_wait_us[i].load() / 1e3,
+                         g_wait_max[i].load() / 1e3);
+            const int h = g_host_of[i].load();
+            char hs[32];
+            if (h > 0) snprintf(hs, sizeof hs, "host thread #%d", h - 1);
+            else snprintf(hs, sizeof hs, "%s", h < 0 ? "several host threads" : "host thread ?");
+            fprintf(stderr, "[kz-ctx]   %s on r13=0x%08X, guest thread 0x%llX (%s), %s%s: %llu calls%s\n", kName[f],
+                    (uint32_t)key, (unsigned long long)(key >> 32), guest_name(key >> 32), hs,
+                    i == g_render.load() ? ", the vertex upload's" : "", (unsigned long long)n, w);
         }
+    for (int f : { F_HOLE, F_FENCE, F_WAIT }) {
+        char a[400];
+        int la = 0;
+        for (int c = 0; c < C_N; c++) {
+            const uint64_t n = g_check[f][c].load();
+            if (n && la < (int)sizeof a - 100) la += snprintf(a + la, sizeof a - la, "%s %s %llu", la ? ";" : "", kCheck[c],
+                                                     (unsigned long long)n);
+        }
+        if (la) fprintf(stderr, "[kz-ctx]   %s, what it wrote:%s\n", kName[f], a);
+    }
 }
 
-/* A call of function f on this guest thread: counts, the first sight of the
- * pair, and the context word it uses against the vertex upload's. */
-uint32_t note(ppu_context* ctx, int f)
+void at_quit()
+{
+    if (on()) summary("at quit");
+}
+
+void every_30s()
+{
+    static std::atomic<uint64_t> next{0};
+    const uint64_t t = now_us();
+    uint64_t nx = next.load(std::memory_order_relaxed);
+    if (t < nx || !next.compare_exchange_strong(nx, t + 30000000u)) return;
+    if (nx) summary("30 s");
+}
+
+/* A call of function f: counts, the first sight of (function, thread), the
+ * first calls on a thread other than the vertex upload's. Returns the slot. */
+int note(ppu_context* ctx, int f)
 {
     const uint32_t r13 = (uint32_t)ctx->gpr[13];
-    const int i = slot_of(r13);
+    const uint64_t tid = ctx->thread_id, key = (tid << 32) | r13;
+    const int i = slot_of(key);
     static std::atomic<int> registered{0};
     if (!registered.exchange(1)) kz_native_at_quit(at_quit);
-    if (g_calls[f][i].fetch_add(1, std::memory_order_relaxed) == 0 && g_said.fetch_add(1) < 48) {
-        const uint32_t toc = (uint32_t)ctx->gpr[2];
-        fprintf(stderr, "[kz-ctx] %s first runs on guest thread r13=0x%08X (lr=0x%08X); its context word at"
-                        " 0x%08X, the vertex upload's at 0x%08X\n",
-                kName[f], r13, (uint32_t)ctx->lr, vm_read32(toc - kQSlot[f]) + 0x1Cu, vm_read32(toc - 0x7CF0u) + 0x1Cu);
+    if (t_host < 0) t_host = g_hosts.fetch_add(1);
+    {
+        int h = g_host_of[i].load(std::memory_order_relaxed);
+        if (!h) g_host_of[i].compare_exchange_strong(h, t_host + 1);
+        else if (h > 0 && h != t_host + 1) g_host_of[i].store(-1);
     }
-    return r13;
+    uint64_t t0 = g_t0.load(std::memory_order_relaxed);
+    if (!t0) { g_t0.compare_exchange_strong(t0, now_us()); t0 = g_t0.load(); }
+    if (f == F_VP) { int r = -1; g_render.compare_exchange_strong(r, i); }
+    if (f == F_HANDOUT) t_handouts++;
+    const uint64_t n = g_calls[f][i].fetch_add(1, std::memory_order_relaxed) + 1;
+    const int render = g_render.load(std::memory_order_relaxed);
+    const bool other = render >= 0 && i != render;
+    if ((n == 1 && g_said.fetch_add(1) < 64) || (other && n <= 8 && g_said_other.fetch_add(1) < 128)) {
+        const uint32_t toc = (uint32_t)ctx->gpr[2];
+        char c[160];
+        callers((uint32_t)ctx->gpr[1], c, sizeof c);
+        fprintf(stderr, "[kz-ctx] %s call %llu at %.3f s on r13=0x%08X, guest thread 0x%llX (%s)%s, host thread #%d"
+                        " (lr=0x%08X); context word 0x%08X, the vertex upload's 0x%08X; callers:%s\n",
+                kName[f], (unsigned long long)n, (now_us() - t0) / 1e6, r13, (unsigned long long)tid, guest_name(tid),
+                other ? ", NOT the vertex upload's thread" : "", t_host, (uint32_t)ctx->lr,
+                vm_read32(toc - kQSlot[f]) + 0x1Cu, vm_read32(toc - 0x7CF0u) + 0x1Cu, c);
+    }
+    if (!(++t_notes & 255u)) every_30s();
+    return i;
 }
 
-/* The hole reserve and the fence: another thread already inside one? */
-void enter(uint32_t r13, int f)
+/* The hole reserve, the fence and the label wait: another thread already inside one? */
+void enter(uint64_t key, int f)
 {
-    uint32_t was = 0;
-    if (!g_inside.compare_exchange_strong(was, r13) && was != r13) {
+    uint64_t was = 0;
+    if (!g_inside.compare_exchange_strong(was, key) && was != key) {
         const uint64_t n = g_overlap.fetch_add(1) + 1;
+        const int g = g_inside_fn.load();
         if (n <= 16)
-            fprintf(stderr, "[kz-ctx] %s starts on r13=0x%08X while r13=0x%08X is inside %s\n", kName[f], r13, was,
-                    kName[g_inside_fn.load() >= 0 ? g_inside_fn.load() : f]);
+            fprintf(stderr, "[kz-ctx] %s starts on r13=0x%08X (guest thread 0x%llX, %s, host thread #%d) while r13=0x%08X"
+                            " (guest thread 0x%llX, %s, host thread #%d) is inside %s\n",
+                    kName[f], (uint32_t)key, (unsigned long long)(key >> 32), guest_name(key >> 32), t_host, (uint32_t)was,
+                    (unsigned long long)(was >> 32), guest_name(was >> 32), g_inside_host.load(), kName[g >= 0 ? g : f]);
         return;
     }
     g_inside_fn.store(f);
+    g_inside_host.store(t_host);
 }
-void leave(uint32_t r13)
+void leave(uint64_t key)
 {
-    uint32_t me = r13;
+    uint64_t me = key;
     g_inside.compare_exchange_strong(me, 0u);
+}
+
+/* n count-1 packets with these headers, at a? */
+bool packets_at(uint32_t a, const uint32_t* hdr, int n)
+{
+    for (int k = 0; k < n; k++)
+        if (vm_read32(a + 8u * (uint32_t)k) != hdr[k]) return false;
+    return true;
+}
+
+/* What a call that wrote n packets wrote, `current` cur0 before and cur1 after. */
+int check_packets(uint32_t cur0, uint32_t cur1, const uint32_t* hdr, int n, bool handout)
+{
+    const uint32_t len = 8u * (uint32_t)n;
+    if (cur1 == cur0) return C_NONE;
+    if (cur1 - len < cur1 && packets_at(cur1 - len, hdr, n)) {
+        if (handout) return C_HANDOUT;
+        if (cur1 - cur0 == len) return C_OK;
+        if (cur1 > cur0 && cur1 - cur0 < 0x10000u) return C_BEFORE;
+    }
+    if (!handout && cur1 > cur0 && cur1 - cur0 < 0x10000u && packets_at(cur0, hdr, n)) return C_AFTER;
+    return C_BROKEN;
+}
+
+void report_check(int f, int c, int slot, ppu_context* ctx, uint32_t at, uint32_t cur0, uint32_t cur1)
+{
+    g_check[f][c].fetch_add(1, std::memory_order_relaxed);
+    if (c == C_OK || c == C_NONE || c == C_HANDOUT) return;
+    if (g_said_check.fetch_add(1) >= 32) return;
+    const uint64_t key = g_key[slot].load();
+    char a[200];
+    int la = 0;
+    for (uint32_t k = 0; k < 12; k++) la += snprintf(a + la, sizeof a - la, " %08X", vm_read32((at & ~3u) + k * 4u));
+    fprintf(stderr, "[kz-ctx] %s on r13=0x%08X (guest thread 0x%llX, %s; lr=0x%08X): %s; current 0x%08X before, 0x%08X"
+                    " after; from 0x%08X:%s\n",
+            kName[f], (uint32_t)key, (unsigned long long)(key >> 32), guest_name(key >> 32), (uint32_t)ctx->lr,
+            kCheck[c], cur0, cur1, at & ~3u, a);
 }
 
 }  // namespace
@@ -116,54 +275,58 @@ void leave(uint32_t r13)
 void func_003174B0(ppu_context* ctx)
 {
     if (!on()) { func_003174B0_lifted(ctx); return; }
-    const uint32_t r13 = note(ctx, F_HOLE);
+    const int slot = note(ctx, F_HOLE);
+    const uint64_t key = g_key[slot].load();
     const uint32_t nwords = (uint32_t)ctx->gpr[3], out = (uint32_t)ctx->gpr[4], toc = (uint32_t)ctx->gpr[2];
     const uint32_t cw = vm_read32(toc - kQSlot[F_HOLE]) + 0x1Cu, cur0 = vm_read32(cw);
-    enter(r13, F_HOLE);
+    enter(key, F_HOLE);
     func_003174B0_lifted(ctx);
-    leave(r13);
+    leave(key);
     const uint32_t hole = vm_read32(out), cur1 = vm_read32(cw);
-    bool ok = !(hole & 127u) && cur1 == hole + nwords * 4u && (vm_read32(hole) >> 29) == 1u;
+    bool ok = !(hole & 127u) && (vm_read32(hole) >> 29) == 1u;
     for (uint32_t k = 1; ok && k < nwords; k++)
         ok = (k & 31u) ? vm_read32(hole + k * 4u) == 0u : (vm_read32(hole + k * 4u) >> 29) == 1u;
-    if (ok) return;
-    const uint64_t n = g_bad_hole.fetch_add(1) + 1;
-    if (n > 16) return;
-    fprintf(stderr, "[kz-ctx] hole reserve on r13=0x%08X (lr=0x%08X, %u words): the hole at 0x%08X does not hold"
-                    " its park and NOPs, or `current` is not just past it: current 0x%08X before, 0x%08X after\n",
-            r13, (uint32_t)ctx->lr, nwords, hole, cur0, cur1);
-    char a[200];
-    int la = 0;
-    for (uint32_t k = 0; k < 12; k++) la += snprintf(a + la, sizeof a - la, " %08X", vm_read32((hole & ~3u) + k * 4u));
-    fprintf(stderr, "[kz-ctx]   at the hole:%s\n", a);
+    const uint32_t end = hole + nwords * 4u;
+    const int c = !ok ? C_BROKEN : cur1 == end ? C_OK : (cur1 > end && cur1 - end < 0x10000u) ? C_AFTER : C_BROKEN;
+    report_check(F_HOLE, c, slot, ctx, hole, cur0, cur1);
 }
 
 void func_00355228(ppu_context* ctx)
 {
     if (!on()) { func_00355228_lifted(ctx); return; }
-    const uint32_t r13 = note(ctx, F_FENCE);
+    const int slot = note(ctx, F_FENCE);
+    const uint64_t key = g_key[slot].load();
     const uint32_t toc = (uint32_t)ctx->gpr[2];
     const uint32_t cw = vm_read32(toc - kQSlot[F_FENCE]) + 0x1Cu, cur0 = vm_read32(cw);
-    enter(r13, F_FENCE);
+    const uint64_t h0 = t_handouts;
+    enter(key, F_FENCE);
     func_00355228_lifted(ctx);
-    leave(r13);
+    leave(key);
     const uint32_t cur1 = vm_read32(cw);
-    if (cur1 == cur0) return;   /* the callback refused: nothing written */
-    if (vm_read32(cur1 - 16u) == 0x00041D6Cu && vm_read32(cur1 - 8u) == 0x00041D70u) return;
-    const uint64_t n = g_bad_fence.fetch_add(1) + 1;
-    if (n > 16) return;
-    char a[200];
-    int la = 0;
-    for (uint32_t k = 0; k < 8; k++) la += snprintf(a + la, sizeof a - la, " %08X", vm_read32(cur1 - 24u + k * 4u));
-    fprintf(stderr, "[kz-ctx] fence on r13=0x%08X (lr=0x%08X): the 16 bytes behind `current` are not it (current 0x%08X"
-                    " before, 0x%08X after); from current-24:%s\n",
-            r13, (uint32_t)ctx->lr, cur0, cur1, a);
+    static const uint32_t hdr[2] = { 0x00041D6Cu, 0x00041D70u };
+    const int c = check_packets(cur0, cur1, hdr, 2, t_handouts != h0);
+    report_check(F_FENCE, c, slot, ctx, c == C_AFTER ? cur0 : cur1 - 24u, cur0, cur1);
 }
 
 void func_00355334(ppu_context* ctx)
 {
-    if (on()) note(ctx, F_WAIT);
+    if (!on()) { func_00355334_lifted(ctx); return; }
+    const int slot = note(ctx, F_WAIT);
+    const uint64_t key = g_key[slot].load();
+    const uint32_t toc = (uint32_t)ctx->gpr[2];
+    const uint32_t cw = vm_read32(toc - kQSlot[F_WAIT]) + 0x1Cu, cur0 = vm_read32(cw);
+    const uint64_t h0 = t_handouts, t0 = now_us();
+    enter(key, F_WAIT);
     func_00355334_lifted(ctx);
+    leave(key);
+    const uint64_t us = now_us() - t0;
+    g_wait_us[slot].fetch_add(us, std::memory_order_relaxed);
+    uint64_t m = g_wait_max[slot].load(std::memory_order_relaxed);
+    while (us > m && !g_wait_max[slot].compare_exchange_weak(m, us)) {}
+    const uint32_t cur1 = vm_read32(cw);
+    static const uint32_t hdr[4] = { 0x00041710u, 0x00041714u, 0x00041714u, 0x00041714u };
+    const int c = check_packets(cur0, cur1, hdr, 4, t_handouts != h0);
+    report_check(F_WAIT, c, slot, ctx, c == C_AFTER ? cur0 : cur1 - 40u, cur0, cur1);
 }
 
 void func_003173F0(ppu_context* ctx)
