@@ -22,12 +22,21 @@ GCM_FIFO_WATCH=1 (off by default) asks four things of it:
   head writes in over one lap), the head is followed as bytes gone forward
   round it, and a change once the head has gone the distance from where it
   was at the read to the word (64 KB short: the title writes a little past
-  its context's `current`) is its next lap, counted as reuse.
+  its context's `current`; a word just in front of the head read with the
+  walker a lap behind is the lap before's) is its next lap, counted as
+  reuse. The head is read again before each verdict.
 - SPU DMA PUTs and line stores (PUTLLC, PUTLLUC) into the IO pages the
   walker reads are logged and listed at a bad word and at a change.
-- does the title ever get a whole ring ahead of the walker, or into the
-  block the walker is in a lap ahead? Each drain pass compares the bytes the
-  head and the walker have gone; the last passes are printed at a bad word.
+- does a word published below put change before the walker reads it (the
+  title writing over commands not read yet, a late write, a stray writer)?
+  At the end of each drain pass the words waiting past get (up to 4 KB) are
+  copied and compared with what a later pass read of them; SPU holes filled
+  meanwhile are counted apart. And does the title ever get a whole ring
+  ahead of the walker, or write in the block the walker is in a lap ahead?
+  Each drain pass compares the bytes the head and the walker have gone (the
+  title waiting at the start of the walker's block, which is how Killzone HD
+  waits for get when the ring is full, is only counted); the last passes
+  are printed at a bad word, with the copy of the words waiting there.
 And at a bad word the 24 bytes around it are read again for 200 ms.
 
 Reports: the first of a run, then a few in each 10 s window. Totals every
@@ -100,10 +109,10 @@ index c2a9346..52e63f4 100644
      vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_cur);      /* put: up to the JUMP */
 diff --git a/libs/video/gcm_fifo_watch.h b/libs/video/gcm_fifo_watch.h
 new file mode 100644
-index 0000000..ba6724e
+index 0000000..f0a0906
 --- /dev/null
 +++ b/libs/video/gcm_fifo_watch.h
-@@ -0,0 +1,627 @@
+@@ -0,0 +1,758 @@
 +/*
 + * gcm_fifo_watch.h -- GCM_FIFO_WATCH=1 (diagnostic, off by default): what the
 + * FIFO walker read, compared with memory again after it read it, and at a bad
@@ -134,10 +143,17 @@ index 0000000..ba6724e
 + *  3. Does an SPU store into the lines the walker reads? SPU DMA PUTs and line
 + *     stores (PUTLLC, PUTLLUC) into watched IO pages are logged; at a bad word
 + *     and at a change, the ones on that line are listed.
-+ *  4. Does the title ever get a whole ring ahead of the walker, or into the
-+ *     block the walker is in a lap ahead (writing over words it has not read
-+ *     yet)? Each drain pass compares the bytes the head has gone with the
-+ *     bytes the walker has gone; the 256 last passes are printed at a bad word.
++ *  4. Does a word published below `put` change before the walker reads it
++ *     (the title writing over commands not read yet, a late write, a stray
++ *     writer)? At the end of each drain pass the words waiting past `get`
++ *     (up to 4 KB) are copied, and when a later pass has gone past them they
++ *     are compared with what it read. SPU holes filled meanwhile are counted
++ *     apart. And does the title ever get a whole ring ahead of the walker, or
++ *     write in the block the walker is in a lap ahead? Each drain pass
++ *     compares the bytes the head has gone with the bytes the walker has gone
++ *     (the title waiting at the start of the walker's block, as it does when
++ *     the ring is full, is only counted); the 256 last passes are printed at
++ *     a bad word.
 + *
 + * And at a bad word the 24 bytes around it are read again for 200 ms (the
 + * walker waits): a late write shows as the words changing under it.
@@ -161,6 +177,9 @@ index 0000000..ba6724e
 +#define GW_SLACK   0x10000u           /* the title writes up to this far past its context's `current` */
 +#define GW_HIST_N  256u               /* drain passes remembered */
 +#define GW_BACK    0x1000u            /* a step back of up to this much is not most of a lap forward */
++#define GW_PEND_N  1024u              /* words waiting past get copied at a drain pass's end */
++#define GW_PRE     1u                 /* gw_q.pre: read before the ring was learnt */
++#define GW_LAPB    2u                 /* ...read with the walker a lap behind the head */
 +
 +typedef struct gw_page {
 +    u32 cur[262144];                  /* each word as the walker read it last */
@@ -172,7 +191,7 @@ index 0000000..ba6724e
 +} gw_page;
 +
 +/* A line read: the title's head then (where it had got to, and the bytes it
-+ * had gone round the ring); pre: read before the ring was known. */
++ * had gone round the ring); pre: GW_PRE, GW_LAPB. */
 +typedef struct { u32 line, mask, head, pre; unsigned long long hcum, t; } gw_q;
 +typedef struct { u32 ea, size, w0, w1; unsigned long long t; } gw_spu;
 +/* A drain pass: ahead = bytes the title's head is ahead of the walker. */
@@ -197,15 +216,24 @@ index 0000000..ba6724e
 +static unsigned long long s_gw_hcum, s_gw_wcum;/* bytes the head and the walker have gone forward round the ring */
 +static u32 s_gw_head0 = 0xFFFFFFFFu;           /* the head when this drain pass began */
 +static unsigned long long s_gw_hcum0;          /* ...and s_gw_hcum then */
++static int s_gw_lapb0;                         /* ...and the walker a lap behind the head then */
++static long long s_gw_ahead_last;              /* the title ahead of the walker at the last drain pass */
++static int s_gw_have_last;
++/* The words waiting past get at the end of the last drain pass that moved. */
++static u32 s_gw_pend[GW_PEND_N], s_gw_pend_io = 0xFFFFFFFFu, s_gw_pend_n, s_gw_pend_cov, s_gw_pend_put, s_gw_pend_head;
++static unsigned long long s_gw_pend_t;
++static long long s_gw_pend_ahead;
++static int s_gw_pend_have;
++static unsigned long long s_gw_pend_snaps, s_gw_pend_words, s_gw_pend_cmd, s_gw_pend_hole;
 +static gw_snap s_gw_hist[GW_HIST_N];
 +static u32 s_gw_hist_i;
 +/* The walker against the title, the run so far. */
-+static unsigned long long s_gw_low_free, s_gw_in_block, s_gw_overrun, s_gw_beyond, s_gw_hback, s_gw_wback,
-+                          s_gw_gap5, s_gw_gap10;
++static unsigned long long s_gw_low_free, s_gw_in_block, s_gw_wait_block, s_gw_overrun, s_gw_beyond, s_gw_hback,
++                          s_gw_wback, s_gw_gap5, s_gw_gap10;
 +/* ...and this 10 s window; and the reports printed in it. */
 +static unsigned long long s_gw_w_ticks, s_gw_w_ahead_sum, s_gw_w_gap_max;
 +static long long s_gw_w_ahead_max;
-+static int s_gw_w_cmd, s_gw_w_hole, s_gw_w_reuse;
++static int s_gw_w_cmd, s_gw_w_hole, s_gw_w_reuse, s_gw_w_pend;
 +
 +static int gw_on_slow(void)
 +{
@@ -284,6 +312,17 @@ index 0000000..ba6724e
 +/* Bytes forward from a to b round the ring (both in it). */
 +static inline u32 gw_fwd(u32 a, u32 b) { return b >= a ? b - a : gw_R() - (a - b); }
 +
++/* The head at h, followed forward round the ring (once the ring is known). */
++static void gw_head_follow(u32 h)
++{
++    if (!s_gw_ring || !gw_in_ring(h)) return;
++    if (gw_in_ring(s_gw_hprev)) {
++        const u32 d = gw_fwd(s_gw_hprev, h);
++        if (d > gw_R() - GW_BACK) s_gw_hback++;   /* a small step back, not a lap: kept at the furthest */
++        else { s_gw_hcum += d; s_gw_hprev = h; }
++    } else s_gw_hprev = h;
++}
++
 +static void gw_q_push(gw_q* q, u32* tail, u32 qhead, u32 line, u32 mask, u32 head, u32 pre,
 +                      unsigned long long hcum, unsigned long long t)
 +{
@@ -296,14 +335,17 @@ index 0000000..ba6724e
 +/* Has the title's head come round over `io` since the read (head h0, c0 bytes
 + * gone then)? 1 yes (its next lap), 0 no, -1 not known. Everything the walker
 + * reads is behind the head: the head reaches it again after going forward the
-+ * distance from h0 to it (a word just past h0 when read: a whole lap more). */
++ * distance from h0 to it. A word just past h0 when read is the lap before's,
++ * the head about to come over it, with the walker a lap behind; with the
++ * walker close behind the head it was written past `current` this lap and
++ * takes a whole lap more. */
 +static int gw_head_passed(u32 h0, unsigned long long c0, u32 pre, u32 io, u32* need_out, u32* moved_out)
 +{
 +    *need_out = *moved_out = 0;
 +    if (!s_gw_ring) return s_gw_wraps ? -1 : 0;   /* before the head first went round: nothing is a next lap */
-+    if (pre || !gw_in_ring(h0) || !gw_in_ring(io)) return -1;
++    if ((pre & GW_PRE) || !gw_in_ring(h0) || !gw_in_ring(io)) return -1;
 +    u32 need = gw_fwd(h0, io);
-+    if (need < GW_SLACK) need += gw_R();
++    if (need < GW_SLACK && !(pre & GW_LAPB)) need += gw_R();
 +    const unsigned long long moved = s_gw_hcum - c0;
 +    *need_out = need;
 +    *moved_out = moved > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)moved;
@@ -314,6 +356,8 @@ index 0000000..ba6724e
 +static void gw_capture(u32 from, u32 to)
 +{
 +    const unsigned long long now = gw_us();
++    /* the words waiting past get last time: how far the walker has gone through them */
++    if (s_gw_pend_io != 0xFFFFFFFFu && from <= s_gw_pend_cov && to > s_gw_pend_cov) s_gw_pend_cov = to;
 +    for (u32 io = from; io < to; ) {
 +        const u32 pend = (io | 0xFFFFFu) + 1u, lim = (to < pend || pend == 0) ? to : pend;
 +        gw_page* p = gw_page_of(io, 1);
@@ -328,8 +372,8 @@ index 0000000..ba6724e
 +            p->line_us[li] = now;
 +            p->cur[wi] = vm_read32(ea0 + (io - io0));
 +            if (!p->mask[li])
-+                gw_q_push(s_gw_q1, &s_gw_q1t, s_gw_q1h, io & ~127u, 0, s_gw_head0, s_gw_ring ? 0u : 1u,
-+                          s_gw_hcum0, now);
++                gw_q_push(s_gw_q1, &s_gw_q1t, s_gw_q1h, io & ~127u, 0, s_gw_head0,
++                          s_gw_ring ? (s_gw_lapb0 ? GW_LAPB : 0u) : GW_PRE, s_gw_hcum0, now);
 +            p->mask[li] |= 1u << (wi & 31u);
 +        }
 +    }
@@ -360,10 +404,16 @@ index 0000000..ba6724e
 +}
 +
 +/* The end of a drain pass: the last packet is consumed now, not next pass. */
++static void gw_pend_check(u32 getoff);
++static void gw_pend_take(u32 getoff);
 +static void gw_drain_end(u32 getoff)
 +{
 +    if (s_gw_prev_io != 0xFFFFFFFFu) gw_consumed(s_gw_prev_io, s_gw_prev_w, getoff);
 +    s_gw_prev_io = 0xFFFFFFFFu;
++    /* The walker has not moved: the copy keeps its age. */
++    if (s_gw_pend_io != 0xFFFFFFFFu && s_gw_pend_cov == s_gw_pend_io && getoff == s_gw_pend_io) return;
++    gw_pend_check(getoff);
++    gw_pend_take(getoff);
 +}
 +
 +static int gw_is_park(u32 io, u32 w)
@@ -417,6 +467,7 @@ index 0000000..ba6724e
 +    const u32 ea = gcm_io2ea(line);
 +    const u32 n = (u32)__builtin_popcount(cm);
 +    u32 k = (u32)__builtin_ctz(cm), need, moved;
++    gw_head_follow(gw_head());   /* the head as it is now: checking a queue of lines takes a while */
 +    const int passed = gw_head_passed(h0, c0, pre, line + k * 4u, &need, &moved);
 +    const u32 head = gw_head();
 +    if (passed > 0) {   /* the title's next lap */
@@ -435,7 +486,7 @@ index 0000000..ba6724e
 +        if (PS3_LOG_FIRST(nu, 4))
 +            fprintf(stderr, "[fifo-watch] io=%08X: %u words changed %.2f ms after the read, reuse not known (%s):"
 +                            " counted apart\n", line + k * 4u, n, (double)(now - t_read) / 1000.0,
-+                    !s_gw_ring ? "the ring not learnt yet" : pre ? "read before the ring was learnt"
++                    !s_gw_ring ? "the ring not learnt yet" : (pre & GW_PRE) ? "read before the ring was learnt"
 +                                                                  : "outside the title's ring");
 +        return;
 +    }
@@ -519,15 +570,11 @@ index 0000000..ba6724e
 +            }
 +        }
 +        if (h != 0xFFFFFFFFu) s_gw_hprev = h;
-+    } else if (gw_in_ring(h)) {
-+        if (gw_in_ring(s_gw_hprev)) {
-+            const u32 d = gw_fwd(s_gw_hprev, h);
-+            if (d > gw_R() - GW_BACK) s_gw_hback++;   /* a small step back, not a lap: kept at the furthest */
-+            else { s_gw_hcum += d; s_gw_hprev = h; }
-+        } else s_gw_hprev = h;
-+    }
++    } else gw_head_follow(h);
 +    s_gw_head0 = s_gw_ring ? s_gw_hprev : h;
 +    s_gw_hcum0 = s_gw_hcum;
++    s_gw_lapb0 = 0;
++    s_gw_have_last = 0;
 +
 +    gw_snap* s = &s_gw_hist[s_gw_hist_i % GW_HIST_N];
 +    s->t = now; s->get = get; s->cget = vm_read32(GCM_CONTROL_GUEST_ADDR + 4); s->put = put; s->head = h;
@@ -544,6 +591,8 @@ index 0000000..ba6724e
 +    s_gw_gprev = get;
 +    const long long ahead = (long long)(s_gw_hcum - s_gw_wcum);
 +    s->have = 1; s->ahead = ahead;
++    s_gw_lapb0 = ahead > (long long)(R / 2u);
++    s_gw_ahead_last = ahead; s_gw_have_last = 1;
 +    s_gw_w_ticks++;
 +    s_gw_w_ahead_sum += ahead > 0 ? (unsigned long long)ahead : 0ull;
 +    if (ahead > s_gw_w_ahead_max) s_gw_w_ahead_max = ahead;
@@ -567,6 +616,10 @@ index 0000000..ba6724e
 +    }
 +    if ((long long)R - ahead < (long long)GW_SLACK) s_gw_low_free++;
 +    if (ahead > (long long)(R / 2u) && bio != 0xFFFFFFFFu && get >= bio && get < eio + 4u) {
++        /* Killzone HD moves its context to the next block, then waits for
++         * get to leave it, then writes 8 NOPs at its start: its head at the
++         * block's start (or those 8 NOPs on) is the title waiting. */
++        if (h != 0xFFFFFFFFu && h <= bio + 32u) { s_gw_wait_block++; return; }
 +        s_gw_in_block++;
 +        if (PS3_LOG_FIRST(ni, 8)) {
 +            fprintf(stderr, "[fifo-watch] the title is writing in the block the walker is in, a lap ahead (%lld bytes"
@@ -575,6 +628,77 @@ index 0000000..ba6724e
 +            gw_hist_print("before it", 50000ull, 24);
 +        }
 +    }
++}
++
++/* The words waiting past get at the last pass's end, against what the walker
++ * read of them since: a command word that changed was written over after it
++ * was published, before it was read. */
++static void gw_pend_check(u32 getoff)
++{
++    (void)getoff;
++    if (s_gw_pend_io == 0xFFFFFFFFu || s_gw_pend_cov <= s_gw_pend_io) return;
++    const u32 io0 = s_gw_pend_io, gone = (s_gw_pend_cov - io0) / 4u, n = gone < s_gw_pend_n ? gone : s_gw_pend_n;
++    gw_page* p = gw_page_of(io0, 0);   /* the copy stays inside one IO page */
++    if (!p) return;
++    u32 nc = 0, nh = 0, first = n;
++    for (u32 i = 0; i < n; i++) {
++        const u32 io = io0 + i * 4u, was = s_gw_pend[i], got = p->cur[(io & 0xFFFFFu) >> 2];
++        if (got == was) continue;
++        if (!was || gw_is_park(io, was)) { nh++; continue; }
++        nc++;
++        if (first == n) first = i;
++    }
++    s_gw_pend_words += n; s_gw_pend_cmd += nc; s_gw_pend_hole += nh;
++    static int np = 0;
++    if (!nc || !gw_cap(&np, 8, &s_gw_w_pend, 2)) return;
++    const unsigned long long now = gw_us();
++    const u32 io = io0 + first * 4u;
++    char ah[48] = "?";
++    if (s_gw_pend_have) snprintf(ah, sizeof ah, "%lld", s_gw_pend_ahead);
++    fprintf(stderr, "[fifo-watch] io=%08X: %u words published below put changed before the walker read them (%u holes"
++                    " filled beside), %.2f ms after they were seen waiting past get: %08X -> %08X; then put=%08X"
++                    " head=%08X ahead=%s (the ring %u KB); now get=%08X put=%08X head=%08X\n",
++            io, nc, nh, (double)(now - s_gw_pend_t) / 1000.0, s_gw_pend[first], p->cur[(io & 0xFFFFFu) >> 2],
++            s_gw_pend_put, s_gw_pend_head, ah, gw_R() >> 10, s_fifo_getoff,
++            vm_read32(GCM_CONTROL_GUEST_ADDR + 0), gw_head());
++    char a[160], b[160];
++    int la = 0, lb = 0;
++    for (u32 j = first >= 4u ? first - 4u : 0u; j < first + 4u && j < n; j++) {
++        const u32 w = ((io0 + j * 4u) & 0xFFFFFu) >> 2;
++        la += snprintf(a + la, sizeof a - la, j == first ? " [%08X]" : " %08X", s_gw_pend[j]);
++        lb += snprintf(b + lb, sizeof b - lb, j == first ? " [%08X]" : " %08X", p->cur[w]);
++    }
++    fprintf(stderr, "[fifo-watch]   waiting:%s | as read:%s\n", a, b);
++    const u32 ea = gcm_io2ea(io & ~127u);
++    if (ea) gw_spu_list("this line:", ea, 128, s_gw_pend_t > 1000000ull ? s_gw_pend_t - 1000000ull : 0);
++}
++
++/* Copy the words waiting past get (published, not read yet), up to 4 KB,
++ * within one IO page and the ring. */
++static void gw_pend_take(u32 getoff)
++{
++    s_gw_pend_io = 0xFFFFFFFFu;
++    const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
++    atomic_thread_fence(memory_order_acquire);   /* the words behind put were stored before it */
++    if (put == getoff) return;
++    u32 lim;
++    if (put > getoff) lim = put;
++    else if (s_gw_ring && gw_in_ring(getoff)) lim = s_gw_rhi;   /* round the end: up to it */
++    else return;
++    const u32 pend = (getoff | 0xFFFFFu) + 1u;
++    if (pend && lim > pend) lim = pend;
++    u32 n = (lim - getoff) / 4u;
++    if (n > GW_PEND_N) n = GW_PEND_N;
++    const u32 ea = gcm_io2ea(getoff);
++    if (!ea || !n || !gw_page_of(getoff, 0)) return;
++    for (u32 i = 0; i < n; i++) s_gw_pend[i] = vm_read32(ea + i * 4u);
++    s_gw_pend_io = s_gw_pend_cov = getoff;
++    s_gw_pend_n = n;
++    s_gw_pend_t = gw_us();
++    s_gw_pend_put = put;
++    s_gw_pend_head = gw_head();
++    s_gw_pend_have = s_gw_have_last; s_gw_pend_ahead = s_gw_ahead_last;
++    s_gw_pend_snaps++;
 +}
 +
 +static void gw_tick(u32 put)
@@ -617,27 +741,33 @@ index 0000000..ba6724e
 +        const unsigned long long spu = __atomic_load_n(&s_gw_spu_n, __ATOMIC_RELAXED),
 +                                 segs = __atomic_load_n(&s_gw_segs, __ATOMIC_RELAXED);
 +        const u32 R = gw_R();
++        char ring[64];
++        if (s_gw_ring) snprintf(ring, sizeof ring, "%llu laps of the %u KB ring", s_gw_hcum / R, R >> 10);
++        else snprintf(ring, sizeof ring, "the ring not learnt yet");
 +        fprintf(stderr, "[fifo-watch] 10 s: %llu lines read and checked (%.1f MB/s), %llu segment switches,"
-+                        " %llu SPU stores into watched pages, head at %08X (%llu laps of the %u KB ring). Run so far:"
++                        " %llu SPU stores into watched pages, head at %08X (%s). Run so far:"
 +                        " changed after the walker read them with the title's head not round yet: command words"
 +                        " %llu at 1 ms and %llu at 5 ms (%llu within 1 KB behind the head), NOP or park words %llu;"
 +                        " the title's next lap over them %llu; reuse not known %llu; SPU stores into lines already"
 +                        " read %llu; check queue drops %llu\n",
 +                s_gw_lines - l0, (double)(s_gw_lines - l0) * 128.0 / (double)(now - t0), segs - g0, spu - s0,
-+                s_gw_head0, R ? s_gw_hcum / R : 0ull, R >> 10,
++                s_gw_head0, ring,
 +                s_gw_word1, s_gw_word2, s_gw_near_head, s_gw_hole, s_gw_reuse, s_gw_unknown,
 +                __atomic_load_n(&s_gw_spu_read, __ATOMIC_RELAXED), s_gw_qdrop);
 +        fprintf(stderr, "[fifo-watch] 10 s walker: the title's head ahead of it by %llu KB on average, %lld KB at"
 +                        " most (%llu drain passes), gaps between drain passes up to %.1f ms. Run so far: passes"
-+                        " with under 64 KB free ahead of the title %llu, the title in the walker's block a lap"
-+                        " ahead %llu, a whole ring ahead %llu, the walker past the head %llu; gaps of 5 ms or more"
-+                        " %llu, of 10 ms or more %llu; head steps back %llu, walker steps back %llu\n",
++                        " with under 64 KB free ahead of the title %llu, the title waiting at the start of the"
++                        " walker's block %llu, writing in it a lap ahead %llu, a whole ring ahead %llu, the walker"
++                        " past the head %llu; gaps of 5 ms or more %llu, of 10 ms or more %llu; head steps back"
++                        " %llu, walker steps back %llu. Words seen waiting past get and read later: %llu (%llu"
++                        " copies), changed before the walker read them: command words %llu, holes filled %llu\n",
 +                s_gw_w_ticks ? (s_gw_w_ahead_sum / s_gw_w_ticks) >> 10 : 0ull, s_gw_w_ahead_max / 1024,
-+                s_gw_w_ticks, (double)s_gw_w_gap_max / 1000.0, s_gw_low_free, s_gw_in_block, s_gw_overrun,
-+                s_gw_beyond, s_gw_gap5, s_gw_gap10, s_gw_hback, s_gw_wback);
++                s_gw_w_ticks, (double)s_gw_w_gap_max / 1000.0, s_gw_low_free, s_gw_wait_block, s_gw_in_block,
++                s_gw_overrun, s_gw_beyond, s_gw_gap5, s_gw_gap10, s_gw_hback, s_gw_wback,
++                s_gw_pend_words, s_gw_pend_snaps, s_gw_pend_cmd, s_gw_pend_hole);
 +        t0 = now; l0 = s_gw_lines; s0 = spu; g0 = segs;
 +        s_gw_w_ticks = s_gw_w_ahead_sum = s_gw_w_gap_max = 0; s_gw_w_ahead_max = 0;
-+        s_gw_w_cmd = s_gw_w_hole = s_gw_w_reuse = 0;
++        s_gw_w_cmd = s_gw_w_hole = s_gw_w_reuse = s_gw_w_pend = 0;
 +    }
 +}
 +
@@ -696,6 +826,16 @@ index 0000000..ba6724e
 +    if (s_gw_ring && gw_in_ring(getoff) && gw_in_ring(s_gw_hprev))
 +        fprintf(stderr, "[fifo-watch]   the title's head %u KB ahead of the bad word round the %u KB ring\n",
 +                gw_fwd(getoff, s_gw_hprev) >> 10, gw_R() >> 10);
++    if (s_gw_pend_io != 0xFFFFFFFFu && getoff >= s_gw_pend_io && getoff < s_gw_pend_io + s_gw_pend_n * 4u) {
++        const u32 i0 = (getoff - s_gw_pend_io) / 4u;
++        char a[200];
++        int la = 0;
++        for (u32 j = i0 >= 8u ? i0 - 8u : 0u; j <= i0 + 4u && j < s_gw_pend_n; j++)
++            la += snprintf(a + la, sizeof a - la, j == i0 ? " [%08X]" : " %08X", s_gw_pend[j]);
++        fprintf(stderr, "[fifo-watch]   the bad word was waiting past get at the end of the last pass, %.2f ms"
++                        " ago (put=%08X head=%08X then):%s\n",
++                (double)(now - s_gw_pend_t) / 1000.0, s_gw_pend_put, s_gw_pend_head, a);
++    } else fprintf(stderr, "[fifo-watch]   the bad word was not among the words waiting past get at the end of the last pass\n");
 +    gw_hist_print("before the bad word", 100000ull, 48);
 +    /* The walker waits here: a write that comes late lands under it. */
 +    static const unsigned at_us[] = { 0, 100, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000 };
@@ -733,10 +873,10 @@ index 0000000..ba6724e
 +#endif
 diff --git a/libs/video/tests/test_gcm_fifo_watch.c b/libs/video/tests/test_gcm_fifo_watch.c
 new file mode 100644
-index 0000000..638737d
+index 0000000..1afcba2
 --- /dev/null
 +++ b/libs/video/tests/test_gcm_fifo_watch.c
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,318 @@
 +/* GCM_FIFO_WATCH (gcm_fifo_watch.h, a diagnostic): a word below put that
 + * changes after the walker read it is reported, a NOP that changes is counted
 + * apart, a change after the title's write head came round the ring over it is
@@ -1000,6 +1140,56 @@ index 0000000..638737d
 +    sleep_ms(2);
 +    walk(ctrl, t8, t8);
 +    check(s_gw_reuse == 3 && s_gw_word1 == 2, "a change just past the head's `current`: the next lap");
++
++    /* 9. Read with the walker a lap behind: head at 320 KB, walker at 352 KB
++     * (the title 992 KB ahead), a word at 0x58000 read there is the lap
++     * before's, just in front of the head. The head comes on 40 KB, over it,
++     * and it changes: reuse (v3 asked a whole lap more and reported it). */
++    vm_write32(ctx + 8, IO_ADDR + 0x50000u);
++    s_gw_wbase = 0;
++    walk(ctrl, 0x58000u, 0x58000u);
++    const unsigned long long reuse9 = s_gw_reuse, word9 = s_gw_word1;
++    u32 t9 = put_probe(0x58000u, 18);
++    walk(ctrl, 0x58000u, t9);
++    vm_write32(ctx + 8, IO_ADDR + 0x5A000u);
++    gw32(IO_ADDR + 0x58004u, 0x3F800000u);
++    sleep_ms(2);
++    walk(ctrl, 0x70000u, 0x70000u);
++    check(s_gw_reuse == reuse9 + 1 && s_gw_word1 == word9, "the walker a lap behind, a word just in front of the head: the next lap");
++
++    /* 10. The title waiting at the start of the walker's block (its context
++     * moved there, its head at the block's start, the walker a lap behind in
++     * it): counted, not reported as writing there. */
++    const unsigned long long wait10 = s_gw_wait_block, in10 = s_gw_in_block;
++    vm_write32(ctx + 8, IO_ADDR + 0u);
++    s_gw_wbase = 0;
++    walk(ctrl, 0x8000u, 0x8000u);
++    check(s_gw_wait_block == wait10 + 1 && s_gw_in_block == in10, "the title waiting at the start of the walker's block: counted apart");
++    vm_write32(ctx + 8, IO_ADDR + 0x4000u);
++    walk(ctrl, 0x8000u, 0x8000u);
++    check(s_gw_in_block == in10 + 1, "the title's head past the start of the walker's block: reported");
++
++    /* 11. Words published below put, waiting past get when a pass stops at
++     * a flip (strict flips): one command word and one NOP are written over
++     * before the next pass reads them. The command word is reported, the NOP
++     * counted as a hole filled. */
++    cellGcmHleSetStrictFlip(1);
++    vm_write32(ctx + 8, IO_ADDR + 0x80000u);
++    s_gw_wbase = 0;
++    u32 z = 0x3000u;
++    gw32(IO_ADDR + z, GCM_FLIP_MARKER);
++    z += 4u;
++    const u32 z1 = put_probe(z, 16);
++    u32 z2 = put_probe(z1, 17);
++    z2 += 8u;                                    /* 2 NOPs */
++    walk(ctrl, 0x3000u, z2);
++    check(s_fifo_getoff == 0x3004u && s_gw_pend_io == 0x3004u && s_gw_pend_n == (z2 - 0x3004u) / 4u,
++          "a pass stopped at a flip: the words waiting past get are copied");
++    gw32(IO_ADDR + z1 + 4u, 0x3F800000u);        /* probe 17's argument */
++    gw32(IO_ADDR + z2 - 8u, 0x00041714u);        /* a NOP */
++    walk(ctrl, 0x3004u, z2);
++    check(s_gw_pend_cmd == 1 && s_gw_pend_hole == 1, "a published word written over before the walker read it: reported, a NOP apart");
++    cellGcmHleSetStrictFlip(0);
 +
 +    printf("[gcm_fifo_watch] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
 +    free(vm_base);
