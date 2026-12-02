@@ -7,6 +7,11 @@ Every download builds the port on your own PC, from your own game. Nothing of th
 game is downloaded. The first build takes 5 to 30 minutes: about five on a fast
 PC with an SSD, nearer half an hour with four cores and a hard disk.
 
+> **About your game's licence.** The PlayStation software licence of your copy may not allow copying, changing or
+> reverse engineering the game, and what the law allows differs from country to country. Building this port from
+> your copy may go against that licence. Use the port only with a copy you own, and decide for yourself; see
+> [LEGAL.md](LEGAL.md).
+
 ## Before you start
 
 You need these files from your own game. No PS3 system software (firmware) is needed.
@@ -47,8 +52,10 @@ install" instead. A
 disc image (`.iso`) must be opened first (double-click it on Windows, or mount it on Linux). Windows 11 unpacks the RPCS3 download by
 itself; on Windows 10, install [7-Zip](https://www.7-zip.org) first.
 
-This project gives no decryption tools or instructions. The setup and the scripts only read your files; on the RPCS3
-route your own RPCS3 decrypts copies of them, and nothing is written into the game's or RPCS3's folders.
+This project gives no instructions for decrypting anything. The setup and the scripts only read your files; on the
+RPCS3 route your own RPCS3 decrypts copies of them, and the disc's data archive is opened by the port's runtime with
+the key your game passes when it starts ([GETTING-FILES.md](GETTING-FILES.md)). Nothing is written into the game's or
+RPCS3's folders.
 
 Your PC: Windows x64 or Linux x64, a CPU with AVX2, and a Vulkan graphics card and driver
 ([requirements.md](requirements.md)). Beside the 4 GB of game files, keep free about 2.4 GB on Windows (3.2 GB
