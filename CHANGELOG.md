@@ -11,6 +11,22 @@ program and folder that build it. Until a release that calls itself playable
 - Linux folder: the first run no longer stops while building its libraries when the folder's path has a space in it
   (for example a game launcher's "Recomp Library" folder): SDL2's install could not make its `libSDL2.so` link
   there (#195).
+- A port folder moved to another folder or drive builds again (#193). The first run stopped before its first line
+  when a saved path was on another drive than the old folder (RPCS3's game folder on D:, the port moved from C:): the
+  setup waited two minutes, said "the build did not start" with an empty log, and its Yes opened
+  C:\Windows\System32. The saved paths that pointed into the old folder now point to the new one, also when the
+  build folder was deleted (work/paths.env now remembers its folder). Windows and Linux.
+- An update whose install folder is gone (moved or renamed by hand) shows the folder page, so the update can go to
+  where the folder is now, and the game files it remembers inside the old folder are taken from the new one. An
+  update whose folder is there shows the page too, filled in with that folder and a note that the update goes
+  there (#202; before, the page was hidden on an update).
+- The setup's build page no longer stays on "Preparing the game's data" after a build that finished (#193): its
+  last status lines could be lost while the setup was reading the file, and Stop then did nothing. The result is
+  written again until it lands, the page also reads it from the build's log, and Stop stops waiting after 30 s.
+- Any error before the build's steps now ends with its reason in the setup and the launchers, with the traceback in
+  work/logs/firstrun-crash.log; with no log yet, the setup's Yes opens work\logs. A missing file saved inside another
+  copy of the port folder is named as a moved folder, with how to give the files again.
+- The build stamp's patch hash in a release folder ends in its patch set instead of "unknown".
 
 ## [0.8.0] - 2026-11-28 (pre-release)
 

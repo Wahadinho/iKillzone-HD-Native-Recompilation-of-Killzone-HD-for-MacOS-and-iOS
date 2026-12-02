@@ -74,6 +74,10 @@ AppSupportURL={#IssuesURL}
 AppUpdatesURL=https://github.com/gustavomorinaga/project-vekta/releases
 VersionInfoVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\ProjectVekta
+; The folder page on an update too, so that ShouldSkipPage decides: hidden while the earlier install's folder is there,
+; shown when it is gone (the player moved it to another folder or drive: issue #193, where the update could only go to
+; the old folder)
+DisableDirPage=no
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -225,6 +229,7 @@ var
   SourcePage: TInputOptionWizardPage;
   RpcsNote: TNewStaticText;
   RpcsBrowse: TNewButton;
+  DirNoteShown: Boolean;   { the update note is set once: ShowDirNote moves the controls under it each time }
   RpcsLooked, RpcsOK: Boolean;
   RpcsHint, RpcsRoot, RpcsGame, RpcsProblems: String;
   GamePage: TInputDirWizardPage;
@@ -234,6 +239,7 @@ var
   DlssCheck: TNewCheckBox;
   StopBtn: TNewButton;
   StopFile: String;
+  StopAsked: Boolean;
   BuildRan, BuildOK, BuildStopped: Boolean;
   BuildReason, BuildLog: String;
 
@@ -442,8 +448,25 @@ begin
   if FileExists(D) then FilesPage.Values[I] := D;
 end;
 
+{ A remembered path inside the earlier install folder, which is gone (moved, issue #193): the same place in the
+  folder picked now, when it is there }
+function MovedPath(P: String): String;
+var
+  Old, Tail: String;
+begin
+  Result := P;
+  Old := AddBackslash(WizardForm.PrevAppDir);
+  if (P = '') or (WizardForm.PrevAppDir = '') or DirExists(WizardForm.PrevAppDir) or
+     (CompareText(Copy(P, 1, Length(Old)), Old) <> 0) then Exit;
+  Tail := Copy(P, Length(Old) + 1, MaxInt);
+  if FileExists(AddBackslash(WizardDirValue) + Tail) or DirExists(AddBackslash(WizardDirValue) + Tail) then
+    Result := AddBackslash(WizardDirValue) + Tail;
+end;
+
 procedure FillFiles;
 begin
+  FilesPage.Values[0] := MovedPath(FilesPage.Values[0]);
+  FilesPage.Values[1] := MovedPath(FilesPage.Values[1]);
   FillFile(0, 'EBOOT.elf');
   FillFile(1, 'data_ps3.psarc');
 end;
@@ -754,8 +777,42 @@ begin
       'holds PS3_GAME).';
 end;
 
+{ An update whose earlier install folder is gone: the player moved or renamed it (issue #193) }
+function PrevDirGone: Boolean;
+begin
+  Result := (WizardForm.PrevAppDir <> '') and not DirExists(WizardForm.PrevAppDir);
+end;
+
+{ The folder page's label is one line high: the moved-folder note wraps, and what is under it moves down }
+procedure ShowDirNote;
+var
+  H: Integer;
+begin
+  H := WizardForm.SelectDirLabel.Height;
+  WizardForm.SelectDirLabel.WordWrap := True;
+  WizardForm.SelectDirLabel.AdjustHeight;
+  H := WizardForm.SelectDirLabel.Height - H;
+  WizardForm.SelectDirBrowseLabel.Top := WizardForm.SelectDirBrowseLabel.Top + H;
+  WizardForm.DirEdit.Top := WizardForm.DirEdit.Top + H;
+  WizardForm.DirBrowseButton.Top := WizardForm.DirBrowseButton.Top + H;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  if (CurPageID = wpSelectDir) and PrevDirGone then begin
+    WizardForm.SelectDirLabel.Caption := '{#AppName} was installed in ' + WizardForm.PrevAppDir + ', which is not ' +
+      'there any more. If you moved it, pick the folder it is in now: the update goes there, and the build finds ' +
+      'your game files at their new place.';
+    ShowDirNote;
+  end else if (CurPageID = wpSelectDir) and (WizardForm.PrevAppDir <> '') and not DirNoteShown then begin
+    { An update shows its folder too, filled in, so the player sees where it goes (#202) }
+    WizardForm.SelectDirLabel.Caption := '{#AppName} is already installed in the folder below: Next updates it ' +
+      'there, keeping your saves, settings and build. To move it, close this setup, move the folder, then run ' +
+      'the setup again.';
+    ShowDirNote;
+    DirNoteShown := True;
+  end;
+  if CurPageID = GamePage.ID then GamePage.Values[0] := MovedPath(GamePage.Values[0]);
   if (CurPageID = SourcePage.ID) and not RpcsLooked then CheckRpcs3(Pick('RPCS3', 'Rpcs3Dir'));
   if CurPageID = FilesPage.ID then FillFiles;
 end;
@@ -964,6 +1021,7 @@ begin
   if MsgBox('Stop the build now?' + #13#10 + #13#10 + 'The steps already done are kept: the next start of ' +
             '{#AppName} resumes where it stopped.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then Exit;
   SaveStringToFile(StopFile, 'stop', False);
+  StopAsked := True;
   Log('build: stop requested');
   StopBtn.Enabled := False;
   StopBtn.Caption := 'Stopping...';
@@ -972,11 +1030,33 @@ end;
 procedure ShowBuildError;
 var
   RC: Integer;
+  Where: String;
 begin
+  { No LOG line came (firstrun.py never got going): the logs folder, not an empty path, which opened the setup's own
+    folder (C:\Windows\System32, issue #193) }
+  Where := BuildLog;
+  if Where = '' then Where := ExpandConstant('{app}\work\logs');
   if MsgBox('The build did not finish:' + #13#10 + #13#10 + BuildReason + #13#10 + #13#10 +
-            'Its log: ' + BuildLog + #13#10 + #13#10 + 'Open the log now? (Start {#AppName} after a fix: the build ' +
+            'Its log: ' + Where + #13#10 + #13#10 + 'Open the log now? (Start {#AppName} after a fix: the build ' +
             'resumes where it stopped.)', mbError, MB_YESNO) = IDYES then
-    ShellExec('open', BuildLog, '', '', SW_SHOW, ewNoWait, RC);
+    if (BuildLog <> '') or DirExists(Where) then
+      ShellExec('open', Where, '', '', SW_SHOW, ewNoWait, RC);
+end;
+
+{ The RESULT line of firstrun.py's log (Log, '' when it has none yet) }
+function LogResult(Path: String; var Line: String): Boolean;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := False;
+  if not LoadStringsFromFile(Path, Lines) then Exit;
+  for I := GetArrayLength(Lines) - 1 downto 0 do
+    if Pos('RESULT ', Lines[I]) = 1 then begin
+      Line := Lines[I];
+      Result := True;
+      Exit;
+    end;
 end;
 
 procedure RunBuild;
@@ -984,7 +1064,7 @@ var
   Page: TOutputProgressWizardPage;
   Py, Status, Params, L, Name, Pct: String;
   Lines: TArrayOfString;
-  RC, P, I, Silent: Integer;
+  RC, P, I, Silent, Polls, StopPolls: Integer;
   Finished: Boolean;
 begin
   Py := ExpandConstant('{app}\work\toolchain-cache\python\python.exe');
@@ -1014,6 +1094,9 @@ begin
     end;
     Finished := False;
     Silent := 0;
+    Polls := 0;
+    StopPolls := 0;
+    StopAsked := False;
     { SetProgress lets the window answer clicks (the Stop button) and repaint; Sleep alone would not }
     while not Finished do begin
       Sleep(250);
@@ -1026,7 +1109,8 @@ begin
           Finished := True;
           BuildOK := False;
           BuildReason := 'The build did not start (no word from it in two minutes). Start Project Vekta from the ' +
-            'Start menu to build on the first start; its console says what is wrong.';
+            'Start menu to build on the first start; its console says what is wrong. The build''s logs are in ' +
+            ExpandConstant('{app}\work\logs') + '.';
           Log('build: ' + BuildReason);
         end;
       end;
@@ -1055,6 +1139,27 @@ begin
           else
             Page.SetText(StepLabel(Name), 'Step ' + Field(L, 'step') + ', ' + Clock(StrToIntDef(Field(L, 'elapsed'), 0)));
           Page.SetProgress(StrToIntDef(Pct, 0) * 10, 1000);
+        end;
+      end;
+      { The status file can miss its last lines (issue #193: the page stayed on step 8/9 after RESULT ok=1, and Stop
+        did nothing, firstrun.py had ended). Every 4 s the log, which firstrun.py only appends to, is read too: its
+        RESULT line ends the wait. }
+      Polls := Polls + 1;
+      if not Finished and (BuildLog <> '') and (Polls mod 16 = 0) and LogResult(BuildLog, L) then begin
+        Finished := True;
+        BuildOK := Field(L, 'ok') = '1';
+        BuildStopped := Field(L, 'step') = 'cancelled';
+        if not BuildOK and (BuildReason = '') then
+          BuildReason := 'The build stopped at the step "' + Field(L, 'step') + '"; its log says why.';
+        Log('build: the result came from the log: ' + L);
+      end;
+      { Stop pressed and no result 30 s later: firstrun.py is gone; stop waiting (the first start resumes) }
+      if not Finished and StopAsked then begin
+        StopPolls := StopPolls + 1;
+        if StopPolls >= 120 then begin
+          Finished := True;
+          BuildStopped := True;
+          Log('build: no answer to the stop in 30 s; stopped waiting');
         end;
       end;
     end;
