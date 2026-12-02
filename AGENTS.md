@@ -93,7 +93,10 @@ of the repository.
   its own (as `0004` does); never leave one failing or skip it.
 - **Anything that reads the game** can run inside `tools/sandbox.sh [--gpu] -- CMD` (bubblewrap: system, repository
   and game files read-only, only `work/` writable, no network). Not yet tried on a full lift, build and run.
-  `tools/check-deps.sh` lists missing build tools.
+  `tools/check-deps.sh` lists missing build tools (`--dev`: the debugging and measuring ones too).
+- **One game and one heavy build at a time on a shared machine.** A run that starts the game holds
+  `work/bench.lock`; lifts and builds hold `work/build.lock`; a benchmark holds both (`flock <lock> <command>`).
+  Which tool answers which question: [docs/dev/tooling.md](docs/dev/tooling.md).
 - A change to the runtime or a patch is checked in the game before it is called working: say which level, how long,
   with what input (`PAD_SCRIPT`, by hand) and what the log or a screenshot showed. Headless runs use
   `PS3RECOMP_VK_WINDOW=0` (see `tools/run.sh`).
@@ -115,7 +118,9 @@ of the repository.
   the Content-Security-Policy, WCAG 2.2 AA, the weight budget; `docs/dev/website.md`) and passes
   `tools/release/check_site.py` and `node tools/site-tests/site_browser.mjs`.
 - Never write that something works unless you ran it, and say how. Findings are dated.
-- Environment switches are documented where they are read (`getenv`), with their default.
+- Environment switches are documented where they are read (`getenv`), with their default. `docs/dev/switches.md`
+  indexes them all; it is generated (`python3 tools/switches.py`, checked by a host test), so a new or moved switch
+  means running it.
 
 ## Commits and pull requests
 
