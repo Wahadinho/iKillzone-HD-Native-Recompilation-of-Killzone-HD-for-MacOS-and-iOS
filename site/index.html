@@ -270,6 +270,7 @@
 <ul class="rlist">
 <li><span class="kind">Fixed</span>Steam Deck (SteamOS, Linux): the game no longer closes a moment after it starts (#209). Its screen offers more than 64 picture formats, which the window took for an error: it gave up the window, and closing it from the wrong thread then crashed the game. The window now reads the whole list, and a window that has to be given up is closed by its own thread.</li>
 <li><span class="kind">Fixed</span>Windows with an Intel GPU: the game no longer crashes inside Intel&#x27;s Vulkan driver a short while into a level (#208). The shader cache was saved to disk while new shaders were being added to it, which that driver does not survive; the save now waits until no shader is being added.</li>
+<li><span class="kind">Fixed</span>The first build no longer runs a PC short of memory (#209: a Steam Deck nearly froze and the build was stopped). The Linux folder&#x27;s compiler added debug information nobody uses, which tripled the memory each of the game&#x27;s largest files needs (about 3 GB instead of 1 GB); it is now off. The build also runs one job per physical core instead of every thread, keeps 4 GB free for the system and plans 1.5 GB per job, and always runs at a lower priority, so the PC stays usable while it compiles. <code>KZ_JOBS</code> and <code>--jobs</code> still choose another number.</li>
 </ul>
 </article>
 <article class="rel">
@@ -312,12 +313,12 @@
 <ul class="clog">
 <li><time>next</time><span><b>Unreleased</b> Steam Deck (SteamOS, Linux): the game no longer closes a moment after it starts (#209). Its screen offers more than 64...</span></li>
 <li><time>next</time><span><b>Unreleased</b> Windows with an Intel GPU: the game no longer crashes inside Intel&#x27;s Vulkan driver a short while into a level (#208)....</span></li>
+<li><time>next</time><span><b>Unreleased</b> The first build no longer runs a PC short of memory (#209: a Steam Deck nearly froze and the build was stopped). The...</span></li>
 <li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> Linux folder: the first run no longer stops while building its libraries when the folder&#x27;s path has a space in it (for...</span></li>
 <li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> A port folder moved to another folder or drive builds again (#193). The first run stopped before its first line when a...</span></li>
 <li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> An update whose install folder is gone (moved or renamed by hand) shows the folder page, so the update can go to where...</span></li>
 <li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> The setup&#x27;s build page no longer stays on &quot;Preparing the game&#x27;s data&quot; after a build that finished (#193): its last...</span></li>
 <li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> Any error before the build&#x27;s steps now ends with its reason in the setup and the launchers, with the traceback in...</span></li>
-<li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> The build stamp&#x27;s patch hash in a release folder ends in its patch set instead of &quot;unknown&quot;.</span></li>
 </ul>
 <p class="small">Newest first; the full list: <a href="https://github.com/gustavomorinaga/project-vekta/blob/main/CHANGELOG.md">CHANGELOG.md</a>.</p>
 </section>

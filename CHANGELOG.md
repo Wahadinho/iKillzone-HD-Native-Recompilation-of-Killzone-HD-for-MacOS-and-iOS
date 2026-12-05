@@ -15,6 +15,11 @@ program and folder that build it. Until a release that calls itself playable
 - Windows with an Intel GPU: the game no longer crashes inside Intel's Vulkan driver a short while into a level
   (#208). The shader cache was saved to disk while new shaders were being added to it, which that driver does not
   survive; the save now waits until no shader is being added.
+- The first build no longer runs a PC short of memory (#209: a Steam Deck nearly froze and the build was stopped).
+  The Linux folder's compiler added debug information nobody uses, which tripled the memory each of the game's
+  largest files needs (about 3 GB instead of 1 GB); it is now off. The build also runs one job per physical core
+  instead of every thread, keeps 4 GB free for the system and plans 1.5 GB per job, and always runs at a lower
+  priority, so the PC stays usable while it compiles. `KZ_JOBS` and `--jobs` still choose another number.
 
 ## [0.8.1] - 2026-12-02 (pre-release)
 
