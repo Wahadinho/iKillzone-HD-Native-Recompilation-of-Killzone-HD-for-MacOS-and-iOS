@@ -8,6 +8,11 @@ program and folder that build it. Until a release that calls itself playable
 ## [Unreleased]
 
 ### Fixed
+- The first build no longer runs a PC short of memory (#209: a Steam Deck nearly froze and the build was stopped).
+  The Linux folder's compiler added debug information nobody uses, which tripled the memory each of the game's
+  largest files needs (about 3 GB instead of 1 GB); it is now off. The build also runs one job per physical core
+  instead of every thread, keeps 4 GB free for the system and plans 1.5 GB per job, and always runs at a lower
+  priority, so the PC stays usable while it compiles. `KZ_JOBS` and `--jobs` still choose another number.
 - A copy of the European disc (BCES-01743) whose `EBOOT.BIN` was signed again for an older system software is taken.
   The setup's "From my disc" refused it with "RPCS3 made the file named below, but it is not the tested one". Its
   `EBOOT.elf` is the tested one but for one word, the SDK version in the program's process parameters: "Use my RPCS3

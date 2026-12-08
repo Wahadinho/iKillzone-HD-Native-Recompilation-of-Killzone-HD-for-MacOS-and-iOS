@@ -259,6 +259,7 @@
 <h3>Unreleased</h3>
 <p class="meta">not released yet</p>
 <ul class="rlist">
+<li><span class="kind">Fixed</span>The first build no longer runs a PC short of memory (#209: a Steam Deck nearly froze and the build was stopped). The Linux folder&#x27;s compiler added debug information nobody uses, which tripled the memory each of the game&#x27;s largest files needs (about 3 GB instead of 1 GB); it is now off. The build also runs one job per physical core instead of every thread, keeps 4 GB free for the system and plans 1.5 GB per job, and always runs at a lower priority, so the PC stays usable while it compiles. <code>KZ_JOBS</code> and <code>--jobs</code> still choose another number.</li>
 <li><span class="kind">Fixed</span>A copy of the European disc (BCES-01743) whose <code>EBOOT.BIN</code> was signed again for an older system software is taken. The setup&#x27;s &quot;From my disc&quot; refused it with &quot;RPCS3 made the file named below, but it is not the tested one&quot;. Its <code>EBOOT.elf</code> is the tested one but for one word, the SDK version in the program&#x27;s process parameters: &quot;Use my RPCS3 install&quot;, the disc route and the first run now put that word back in the copy they keep in <code>work/prep</code>, and keep it only when its SHA-256 is then the tested file&#x27;s, so the build is made from the same file as from any other copy. A file that differs in any other byte is refused as before. Checked on Windows 11 on 2026-12-05 with such a copy: it built, and a run reached Level 1 (<a href="https://github.com/gustavomorinaga/project-vekta/blob/main/docs/dev/editions.md">docs/dev/editions.md</a>).</li>
 <li><span class="kind">Fixed</span>&quot;Use my RPCS3 install&quot; finds the European disc&#x27;s game when it is kept as an installed folder (<code>dev_hdd0/game/BCES01743</code>), and reads its own <code>data_ps3.psarc</code>; it said that RPCS3 had no Killzone HD.</li>
 <li><span class="kind">Fixed</span>Steam Deck (SteamOS, Linux): the game no longer closes a moment after it starts (#209). Its screen offers more than 64 picture formats, which the window took for an error: it gave up the window, and closing it from the wrong thread then crashed the game. The window now reads the whole list, and a window that has to be given up is closed by its own thread.</li>
@@ -303,6 +304,7 @@
 <section id="changelog" class="promo term">
 <h3>Changelog</h3>
 <ul class="clog">
+<li><time>next</time><span><b>Unreleased</b> The first build no longer runs a PC short of memory (#209: a Steam Deck nearly froze and the build was stopped). The...</span></li>
 <li><time>next</time><span><b>Unreleased</b> A copy of the European disc (BCES-01743) whose EBOOT.BIN was signed again for an older system software is taken. The...</span></li>
 <li><time>next</time><span><b>Unreleased</b> &quot;Use my RPCS3 install&quot; finds the European disc&#x27;s game when it is kept as an installed folder...</span></li>
 <li><time>next</time><span><b>Unreleased</b> Steam Deck (SteamOS, Linux): the game no longer closes a moment after it starts (#209). Its screen offers more than 64...</span></li>
@@ -310,7 +312,6 @@
 <li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> Linux folder: the first run no longer stops while building its libraries when the folder&#x27;s path has a space in it (for...</span></li>
 <li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> A port folder moved to another folder or drive builds again (#193). The first run stopped before its first line when a...</span></li>
 <li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> An update whose install folder is gone (moved or renamed by hand) shows the folder page, so the update can go to where...</span></li>
-<li><time datetime="2026-12-02">12-02</time><span><b>0.8.1</b> The setup&#x27;s build page no longer stays on &quot;Preparing the game&#x27;s data&quot; after a build that finished (#193): its last...</span></li>
 </ul>
 <p class="small">Newest first; the full list: <a href="https://github.com/gustavomorinaga/project-vekta/blob/main/CHANGELOG.md">CHANGELOG.md</a>.</p>
 </section>
