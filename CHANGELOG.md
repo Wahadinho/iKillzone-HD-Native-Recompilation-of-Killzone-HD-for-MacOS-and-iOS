@@ -29,6 +29,19 @@ program and folder that build it. Until a release that calls itself playable
 - Windows with an Intel GPU: the game no longer crashes inside Intel's Vulkan driver a short while into a level
   (#208). The shader cache was saved to disk while new shaders were being added to it, which that driver does not
   survive; the save now waits until no shader is being added.
+- Trophies: a debug switch set to an empty value (`KZ_DEBUG_MENU=` or `KZ_UNLOCK_LEVELS=`) turned the debug menu or
+  every level on and still let the session store trophies. A switch is now on only when it has a value, for the
+  feature and for the trophy block alike.
+- The shader cache is no longer written to disk again and again when nothing in it changed: a run whose shaders were
+  all known already rewrote about 8 MB every 17 seconds. The game now writes the file only when its content changes.
+- Building from a fresh clone on Windows: patch 3022 failed to apply ("patch does not apply" in `cellSaveData.c`) when
+  Git's `core.autocrlf` was on, as Git for Windows sets it, even after the submodule was checked out again. The patch
+  step now applies every patch with that setting off.
+- The first build no longer skips the step that translates the game's code when that step's files are gone or
+  were cut short (a build stopped halfway, or the work folder tidied by hand): it used to check only the game files
+  and the port's own files, and the compile then failed with nothing to build. It now checks the translated files
+  too and translates again when they are missing or changed. A file added to the game's folder no longer makes it
+  translate the game again: the game folder counts by its place, its `PARAM.SFO` and its data file.
 
 ## [0.8.1] - 2026-12-02 (pre-release)
 
