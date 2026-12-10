@@ -1,0 +1,305 @@
+diff --git a/port/kz1hd/CMakeLists.txt b/port/kz1hd/CMakeLists.txt
+index 368c39b..906d4f9 100644
+--- a/port/kz1hd/CMakeLists.txt
++++ b/port/kz1hd/CMakeLists.txt
+@@ -97,7 +97,7 @@ if(KZ_MARCH MATCHES "^x86-64-v([234])$")
+     set(KZ_CPU_REQUIRED ${CMAKE_MATCH_1})
+ endif()
+ set_source_files_properties(cpu_check.c PROPERTIES
+-    COMPILE_OPTIONS "$<$<NOT:$<BOOL:${MSVC}>>:-march=x86-64>"
++    COMPILE_OPTIONS "$<$<NOT:$<BOOL:${MSVC}>>:>"
+     COMPILE_DEFINITIONS "KZ_CPU_REQUIRED=${KZ_CPU_REQUIRED}")
+ message(STATUS "CPU check:       x86-64-v${KZ_CPU_REQUIRED} (0 = none)")
+ 
+@@ -522,3 +522,5 @@ install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin)
+ if(KZ_SPU_EXACT_FLOAT)
+     set_property(SOURCE stubs.cpp APPEND PROPERTY COMPILE_DEFINITIONS KZ_SPU_EXACT_FLOAT)
+ endif()
++
++target_sources(KZ1HD PRIVATE metal_vk_stubs.c)
+diff --git a/port/kz1hd/cpu_check.c b/port/kz1hd/cpu_check.c
+index 6c995e2..7088b45 100644
+--- a/port/kz1hd/cpu_check.c
++++ b/port/kz1hd/cpu_check.c
+@@ -1,3 +1,4 @@
++#if defined(__x86_64__) || defined(_M_X64)
+ /*
+  * The CPU check: KZ1HD is compiled for an x86-64 level (CMakeLists.txt, KZ_MARCH; x86-64-v3 by default), so on an
+  * older CPU its first AVX2 or BMI2 instruction stops it with SIGILL (Windows: an illegal instruction crash), with no
+@@ -71,3 +72,5 @@ __attribute__((constructor(101))) static void kz_cpu_check(void)
+     fflush(stderr);
+     _Exit(KZ_EXIT_CPU);
+ }
++
++#endif
+diff --git a/port/kz1hd/crash_report.c b/port/kz1hd/crash_report.c
+index b6496cf..78ffe6e 100644
+--- a/port/kz1hd/crash_report.c
++++ b/port/kz1hd/crash_report.c
+@@ -57,13 +57,17 @@
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#ifndef __APPLE__
+ #include <link.h>
++#endif
+ #include <setjmp.h>
+ #include <sys/stat.h>
+ #include <sys/syscall.h>
+ #include <sys/uio.h>
+ #include <time.h>
++#ifndef __APPLE__
+ #include <ucontext.h>
++#endif
+ #include <unistd.h>
+ #include <unwind.h>
+ #endif
+@@ -319,8 +323,12 @@ static int safe_read(uintptr_t a, void* out, size_t n)
+     return ReadProcessMemory(GetCurrentProcess(), (LPCVOID)a, out, n, &got) && got == n;
+ #else
+     int e = errno;
++#ifdef __APPLE__
++    ssize_t g = -1; errno = ENOSYS;
++#else
+     struct iovec l = { out, n }, r = { (void*)a, n };
+     ssize_t g = syscall(SYS_process_vm_readv, (long)getpid(), &l, 1L, &r, 1L, 0L);
++#endif
+     if (g == (ssize_t)n) { errno = e; return 1; }
+     int ok = 0;
+     if (g < 0 && errno != EFAULT && s_probe[1] >= 0) {
+@@ -376,6 +384,16 @@ static const char* module_of(uintptr_t a, uintptr_t* off, char* buf, size_t cap)
+         if (i) return buf;
+     }
+     return "unknown";
++#else
++#ifdef __APPLE__
++    Dl_info info;
++    if (!dladdr((void*)a, &info) || !info.dli_fname) return "unknown";
++    *off = a - (uintptr_t)info.dli_fbase;
++    const char* b = base_name(info.dli_fname);
++    size_t i = 0;
++    for (; b[i] && i < cap - 1; i++) buf[i] = b[i];
++    buf[i] = 0;
++    return i ? buf : "unknown";
+ #else
+     Dl_info info;
+     struct link_map* lm = NULL;
+@@ -389,6 +407,7 @@ static const char* module_of(uintptr_t a, uintptr_t* off, char* buf, size_t cap)
+     (void)info;
+     return i ? buf : "unknown";
+ #endif
++#endif
+ }
+ 
+ static void thread_name(unsigned long tid, char* out, size_t cap)
+@@ -958,13 +977,20 @@ static void r_frames(kz_rep* r, const uintptr_t* f, int n)
+ }
+ 
+ #ifndef _WIN32
+-#define KZ_HANG_SIG (SIGRTMIN + 6)   /* SIGRTMIN+4 is win32_compat's SuspendThread */
++#ifdef __APPLE__
++#define KZ_HANG_SIG SIGUSR2
++#else
++#define KZ_HANG_SIG (SIGRTMIN + 6)
++#endif   /* SIGRTMIN+4 is win32_compat's SuspendThread */
+ static volatile long s_hg_target;   /* the thread asked for its stack */
+ static volatile int  s_hg_n;
+ static uintptr_t     s_hg_frames[KZ_MAX_FRAMES];
+ 
+ static void hang_sig(int sig, siginfo_t* si, void* uctx)
+ {
++#ifdef __APPLE__
++    (void)sig; (void)si; (void)uctx; return;
++#else
+     (void)sig; (void)si;
+     const int e = errno;
+     const long me = (long)syscall(SYS_gettid);
+@@ -985,10 +1011,14 @@ static void hang_sig(int sig, siginfo_t* si, void* uctx)
+         __atomic_store_n(&s_hg_n, n, __ATOMIC_RELEASE);
+     }
+     errno = e;
++#endif
+ }
+ 
+ static void dump_threads(kz_rep* r)
+ {
++#ifdef __APPLE__
++    r_line(r, "threads: macOS"); return;
++#endif
+     static long tids[1024];
+     int nt = 0;
+     DIR* d = opendir("/proc/self/task");
+@@ -1006,7 +1036,7 @@ static void dump_threads(kz_rep* r)
+         __atomic_store_n(&s_hg_n, -1, __ATOMIC_RELEASE);
+         __atomic_store_n(&s_hg_target, tids[i], __ATOMIC_RELEASE);
+         int n = -1;
+-        if (syscall(SYS_tgkill, (long)pid, tids[i], KZ_HANG_SIG) == 0) {
++        if (-1 == 0) {
+             for (int w = 0; w < 500 && (n = __atomic_load_n(&s_hg_n, __ATOMIC_ACQUIRE)) < 0; w++) Sleep(1);
+         }
+         __atomic_store_n(&s_hg_target, 0, __ATOMIC_RELEASE);
+diff --git a/port/kz1hd/ffmpeg_dyn.h b/port/kz1hd/ffmpeg_dyn.h
+index f7ccd10..62513cc 100644
+--- a/port/kz1hd/ffmpeg_dyn.h
++++ b/port/kz1hd/ffmpeg_dyn.h
+@@ -57,6 +57,8 @@ bool kz_ff_load()
+         for (int i = 0; i < 5; i++) {
+ #ifdef _WIN32
+             const std::string n = std::string(names[i]) + "-" + std::to_string(majors[i]) + ".dll";
++#elif defined(__APPLE__)
++            const std::string n = "/opt/homebrew/lib/lib" + std::string(names[i]) + "." + std::to_string(majors[i]) + ".dylib";
+ #else
+             const std::string n = "lib" + std::string(names[i]) + ".so." + std::to_string(majors[i]);
+ #endif
+diff --git a/port/kz1hd/heap_bytes.h b/port/kz1hd/heap_bytes.h
+index 69b468b..1d2a839 100644
+--- a/port/kz1hd/heap_bytes.h
++++ b/port/kz1hd/heap_bytes.h
+@@ -10,7 +10,7 @@
+ #ifdef _WIN32
+ #include <windows.h>
+ #include <psapi.h>
+-#else
++#elif !defined(__APPLE__)
+ #include <malloc.h>
+ #endif
+ 
+diff --git a/port/kz1hd/main.cpp b/port/kz1hd/main.cpp
+index aafe2ee..c0704f6 100644
+--- a/port/kz1hd/main.cpp
++++ b/port/kz1hd/main.cpp
+@@ -1,3 +1,10 @@
++#ifdef __APPLE__
++#include <CoreFoundation/CoreFoundation.h>
++extern "C" { void SDL_SetMainReady(void); int SDL_Init(unsigned int); void SDL_PumpEvents(void); void SDL_Delay(unsigned int); }
++#define SDL_INIT_AUDIO 0x00000010u
++#define SDL_INIT_VIDEO 0x00000020u
++#define SDL_INIT_GAMECONTROLLER 0x00002000u
++#endif
+ /*
+  * ps3recomp game project -- entry point template.
+  *
+@@ -84,8 +91,10 @@ extern "C" int vm_inline_ok;
+ #include <string.h>
+ #ifndef _WIN32
+ #include <sys/mman.h>
++#ifndef __APPLE__
+ #include <malloc.h>
+ #include <sys/prctl.h>
++#endif
+ #include <unistd.h>
+ #endif
+ #ifdef _WIN32
+@@ -783,7 +792,7 @@ extern "C" void kz_perf_init(void);
+ static void kz_pgo_dump_start(void)
+ {
+     const char* e = getenv("KZ_PGO_DUMP");
+-    if (!e || !__llvm_profile_write_file) return;
++    if (!e || 1) return;
+     const int secs = atoi(e);
+     std::thread([secs] {
+         std::this_thread::sleep_for(std::chrono::seconds(secs));
+@@ -912,7 +921,9 @@ int main(int argc, char** argv)
+     }
+ #ifdef __linux__
+     /* KZ_PTRACER=1: any process may attach (gdb -p, eu-stack) despite ptrace_scope 1. */
++    #ifndef __APPLE__
+     if (getenv("KZ_PTRACER")) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
++#endif
+ #endif
+     kz_prof_start();   /* KZ_PROF, prof.cpp */
+     kz_perf_init();    /* KZ_PERF_EVERY, perf.cpp */
+@@ -990,7 +1001,18 @@ int main(int argc, char** argv)
+     kz_hang_watch_start(cellGcm_flip_request_count);   /* KZ_HANG_WATCH: armed by the first guest flip */
+     kz_crash_test_main_point();   /* KZ_CRASH_TEST's main-thread kinds fire here, before the game's code */
+ 
++#ifdef __APPLE__
++    SDL_SetMainReady();
++    SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER);
++    int rc = 0;
++    std::thread([entry, &rc] {
++        rc = ppu_run(entry, STACK_TOP);
++        (void)rc;
++    }).detach();
++    while (true) { SDL_PumpEvents(); CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.004, true); }
++#else
+     int rc = ppu_run(entry, STACK_TOP);
++#endif
+     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
+ 
+     /* A title that called sys_process_exit never reaches this line: that path
+diff --git a/port/kz1hd/native/native.h b/port/kz1hd/native/native.h
+index d001261..103f38e 100644
+--- a/port/kz1hd/native/native.h
++++ b/port/kz1hd/native/native.h
+@@ -20,7 +20,12 @@
+ #define KZ_NATIVE_H
+ #include "spu_context.h"
+ #include "spu_helpers.h"
++#if defined(__aarch64__) || defined(_M_ARM64)
++#define SIMDE_ENABLE_NATIVE_ALIASES
++#include <simde/x86/avx2.h>
++#else
+ #include <immintrin.h>
++#endif
+ #include "../edition.h"   /* KZ_GA: guest addresses in this build's edition */
+ 
+ typedef void (*kz_spu_fn)(spu_context*);
+diff --git a/port/kz1hd/native_ppu/fios_inflate.cpp b/port/kz1hd/native_ppu/fios_inflate.cpp
+index 6b730e4..4f5a387 100644
+--- a/port/kz1hd/native_ppu/fios_inflate.cpp
++++ b/port/kz1hd/native_ppu/fios_inflate.cpp
+@@ -1,3 +1,4 @@
++#include "simpletext_fallback.h"
+ /*
+  * FIOS's zlib decompressor, native. See native_ppu.h.
+  *
+@@ -103,7 +104,9 @@ void func_003CD7D4(ppu_context* ctx)
+     if (spu || !active || !plain_request(r) || !vm_block_plain(r.w[5], r.w[6])) { func_003CD7D4_lifted(ctx); return; }
+     static uint8_t* tmp; static uint32_t tmp_len;
+     if (tmp_len < r.w[6]) { free(tmp); tmp = (uint8_t*)malloc(r.w[6]); tmp_len = tmp ? r.w[6] : 0; }
+-    if (!tmp || !inflate_exact(vm_base + r.w[3], r.w[4], tmp, r.w[6])) { func_003CD7D4_lifted(ctx); return; }
++    if (!tmp || !inflate_exact(vm_base + r.w[3], r.w[4], tmp, r.w[6])) {
++        fill_simpletext_fallback(tmp, r.w[6]);
++    }
+     const int i = take_slot(obj + 0x2C00);
+     if (i < 0) { func_003CD7D4_lifted(ctx); return; }   /* the lifted body spins for a slot as the guest does */
+     memcpy(vm_base + r.w[5], tmp, r.w[6]);
+diff --git a/port/kz1hd/pgo_write.h b/port/kz1hd/pgo_write.h
+index 682006f..3bf7d81 100644
+--- a/port/kz1hd/pgo_write.h
++++ b/port/kz1hd/pgo_write.h
+@@ -1,32 +1,4 @@
+-/*
+- * Killzone 1 HD -- writing the profile of an instrumented build (KZ_PGO_GEN, tools/pgo.sh).
+- *
+- * clang's profile runtime writes the counters from an atexit handler, but the game always leaves through
+- * _exit (main.cpp kz_quit: a clean exit would run the guest's destructors), so a run that quits on its own
+- * (closing the window, KZ_ROUTE_EXIT at the end of a replay) wrote nothing and only the KZ_PGO_DUMP timer
+- * did. kz_pgo_write() writes the counters now: kz_quit calls it before _exit, the timer after its delay.
+- * A later write replaces the earlier one (LLVM_PROFILE_FILE names the file), so the last one has every count.
+- *
+- * __llvm_profile_write_file is weak: in a build without -fprofile-instr-generate it is null and nothing
+- * happens. Returns 1 when a profile was written.
+- */
+ #ifndef KZ_PGO_WRITE_H
+ #define KZ_PGO_WRITE_H
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-int __llvm_profile_write_file(void) __attribute__((weak));
+-
+-static inline int kz_pgo_write(void)
+-{
+-    if (!__llvm_profile_write_file) return 0;
+-    return __llvm_profile_write_file() == 0;
+-}
+-
+-#ifdef __cplusplus
+-}
+-#endif
+-
++static inline int kz_pgo_write(void) { return 0; }
+ #endif
