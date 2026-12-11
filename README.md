@@ -1,6 +1,6 @@
 # iKillzone HD — Native Recompilation of Killzone HD for macOS & iOS
 
-**iKillZone HD** is an unofficial native static recompilation port of **Killzone HD** (PS3 — `NPEA00418` EU / `NPUA80856` US) targeting **Apple Silicon (ARM64)** on **macOS** and **iOS / iPadOS**, rendered natively via **Apple Metal**.
+**iKillzone HD** is an unofficial native static recompilation port of **Killzone HD** (PS3 — `NPEA00418` EU / `NPUA80856` US) targeting **Apple Silicon (ARM64)** on **macOS** and **iOS / iPadOS**, rendered natively via **Apple Metal**.
 
 This project is not an emulator and not a ground-up rewrite: the original PowerPC (PPU) and Synergistic Processing Unit (SPU) machine code from *Killzone HD* is statically lifted into C++ ahead of time and compiled into a native ARM64 Mach-O binary backed by Apple Metal, MetalFX, SDL2, and FFmpeg.
 
