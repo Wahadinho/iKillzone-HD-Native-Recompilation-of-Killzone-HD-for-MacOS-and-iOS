@@ -48,6 +48,15 @@ This project is not an emulator and not a ground-up rewrite: the original PowerP
 
 ---
 
+## Why Is There No Prebuilt Launcher, `.dmg`, or `.ipa`?
+
+Unlike an emulator (such as RPCS3) that loads and interprets/JIT-compiles a game executable at runtime, **static recompilation translates the game's original PowerPC (`EBOOT.elf`) and SPU machine code directly into C++ (`work/lift/gen`) and compiles it into the native `KZ1HD` binary itself**.
+
+- **Copyright & Legal Compliance**: Because the compiled macOS `.app` and iOS `.ipa` binaries contain statically translated game code derived from *Killzone HD*, distributing prebuilt executables or launchers would infringe copyright and cannot be hosted in this repository.
+- **iOS Platform Restrictions (`W^X` / No JIT)**: Standard iOS/iPadOS apps are prohibited from dynamically generating executable machine code on-device, meaning the ahead-of-time C++ lifting and ARM64 compilation must be performed on your Mac using your own legally dumped copy of the game.
+
+---
+
 ## Credits & Acknowledgments
 
 This port stands directly on the shoulders of the upstream static recompilation community:
