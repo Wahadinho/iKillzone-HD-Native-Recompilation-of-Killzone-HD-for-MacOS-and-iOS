@@ -7,10 +7,11 @@ This project is not an emulator and not a ground-up rewrite: the original PowerP
 > **Bring Your Own Game — Legal Notice:** This repository contains **zero copyrighted game assets, binaries, firmware, cryptographic keys, or decryption tools**. You must provide your own legally dumped copy of *Killzone HD*.
 >
 > <p align="center">
-  <a href="https://ko-fi.com/wahadinho" target="_blank">
-    <img src="https://ko-fi.com" height="50" alt="Buy Me a Sandwich at ko-fi.com" />
+  <a href="https://ko-fi.com/wahadinho">
+    <img src="https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" />
   </a>
 </p>
+
 
 
 ---
