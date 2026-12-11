@@ -1,0 +1,212 @@
+diff --git a/port/kz1hd/pcoptions.cpp b/port/kz1hd/pcoptions.cpp
+index caef065..ac3171c 100644
+--- a/port/kz1hd/pcoptions.cpp
++++ b/port/kz1hd/pcoptions.cpp
+@@ -72,6 +72,7 @@ extern volatile int g_kz_tick_hz;           /* main.cpp: the game clock's rate *
+ extern volatile double g_kz_guest_vblank_hz;
+ extern volatile double g_kz_flip_hz;
+ void pad_mouse_take(int* dx, int* dy);
++void kz_ios_consume_raw_aim(int* out_dx, int* out_dy);
+ void pad_mouse_ui_state(int* x, int* y, int* w, int* h, unsigned* buttons, int* wheel);
+ void pad_inject(unsigned mask, int reads);
+ void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+@@ -281,7 +282,7 @@ static void post_load(void)
+         const std::string t = std::to_string(v);
+         if (s_ini[e.key] != t) { s_ini[e.key] = t; changed = true; }
+     }
+-    if (s_ini["antialiasing"] != "off" && s_ini["antialiasing"] != "mlaa") { s_ini["antialiasing"] = "mlaa"; changed = true; }
++    if (s_ini["antialiasing"] != "off" && s_ini["antialiasing"] != "mlaa" && s_ini["antialiasing"] != "fxaa" && s_ini["antialiasing"] != "smaa" && s_ini["antialiasing"] != "cas") { s_ini["antialiasing"] = "fxaa"; changed = true; }
+     if (changed) ini_write();
+ }
+ /* Every frame (main.cpp): the cameras' aspect follows the window's, or the
+@@ -415,6 +416,9 @@ static void player_look(ppu_context* ctx)
+     func_00291FA8(ctx);
+     int dx, dy;
+     pad_mouse_take(&dx, &dy);
++#ifdef KZ_IOS
++    { int idx = 0, idy = 0; kz_ios_consume_raw_aim(&idx, &idy); dx += idx; dy += idy; }
++#endif
+     kz_route_mouse(&dx, &dy);
+     kz_route_tick_end(obj);
+     static pc_look_carry carry;   /* the clock object (0x828734) counts ticks at +0x6C */
+@@ -551,6 +555,17 @@ static void res_list(void)
+     const int n = rsx_vulkan_display_sizes(sz, 32);
+     if (sscanf(s_ini["resolution"].c_str(), "%dx%d", &w, &h) != 2) w = h = 0;
+     for (int i = 0, c = kz_res_list(sz, n, w, h, out, 16); i < c; i++) s_res.push_back({ out[i][0], out[i][1] });
++#ifdef KZ_IOS
++    const int ios_modes[][2] = {
++        {1180, 820}, {2360, 1640}, {1366, 1024}, {2732, 2048},
++        {1280, 590}, {1920, 886},  {2556, 1179}, {2796, 1290}
++    };
++    for (auto& m : ios_modes) {
++        bool exists = false;
++        for (auto& r : s_res) if (r.first == m[0] && r.second == m[1]) exists = true;
++        if (!exists) s_res.push_back({ m[0], m[1] });
++    }
++#endif
+     fprintf(stderr, "[kz] Resolution row: %d display sizes, %zu offered, setting %dx%d\n", n, s_res.size(), w, h);
+ }
+ static int res_index(void)
+@@ -762,7 +777,11 @@ static void post_apply(void)
+ {
+     post_load();
+     rsx_vulkan_set_motion_blur(kz_post_pct[KZ_POST_MOTION_BLUR] > 0);
+-    rsx_vulkan_set_mlaa(s_ini["antialiasing"] != "off");
++    {
++        const std::string& aa = s_ini["antialiasing"];
++        int aa_mode = (aa == "off") ? 0 : (aa == "smaa" ? 2 : (aa == "cas" ? 3 : 1));
++        rsx_vulkan_set_mlaa(aa_mode);
++    }
+     rsx_vulkan_set_glow_strength(kz_post_256(kz_post_pct[KZ_POST_GLOW]));
+ }
+ static void get_post_key(ppu_context* c, const char* key) { wrf((uint32_t)c->gpr[4], (float)kz_post_row(atoi(s_ini[key].c_str()))); }
+@@ -774,9 +793,19 @@ static void get_grain(ppu_context* c) { attr_log("get_grain", c); get_post_key(c
+ static void set_grain(ppu_context* c) { attr_log("set_grain", c); set_post_key(c, "film_grain"); }
+ static void get_glow(ppu_context* c) { attr_log("get_glow", c); get_post_key(c, "glow"); }
+ static void set_glow(ppu_context* c) { attr_log("set_glow", c); set_post_key(c, "glow"); }
+-static void get_aa(ppu_context* c) { attr_log("get_aa", c); wrf((uint32_t)c->gpr[4], s_ini["antialiasing"] == "off" ? 1.0f : 0.0f); }
+-static void set_aa(ppu_context* c) { attr_log("set_aa", c); if ((int32_t)c->gpr[5] != 2 || !dep_on(PC_DEP_ANTIALIASING)) return;
+-    s_ini["antialiasing"] = lroundf(in_f(c)) == 1 ? "off" : "mlaa"; ini_write(); post_apply(); }
++static void get_aa(ppu_context* c) {
++    attr_log("get_aa", c);
++    const std::string& a = s_ini["antialiasing"];
++    float v = (a == "off") ? 0.0f : (a == "smaa") ? 2.0f : (a == "cas") ? 3.0f : 1.0f;
++    wrf((uint32_t)c->gpr[4], v);
++}
++static void set_aa(ppu_context* c) {
++    attr_log("set_aa", c);
++    if ((int32_t)c->gpr[5] != 2 || !dep_on(PC_DEP_ANTIALIASING)) return;
++    int v = (int)lroundf(in_f(c));
++    s_ini["antialiasing"] = (v == 0) ? "off" : (v == 2) ? "smaa" : (v == 3) ? "cas" : "fxaa";
++    ini_write(); post_apply();
++}
+ /* Widescreen and Aspect Ratio at once: the frame's fit to the window (fill: anamorphic to its aspect, or the forced
+  * aspect's box), the box itself, and the cameras' aspect (kz_view_update) */
+ static void aspect_apply(void)
+@@ -946,6 +975,13 @@ static void kz_pc_inject_attrs(ppu_context* ctx)
+  *   - the frontend's Options: a "PC" item above Audio, the same screen.
+  * The PC screen's rows are attributes added to ControllerConfig (above), on
+  * the player's profile; the resolutions are the display's. */
++#ifdef KZ_IOS
++#define KZ_PLAT_LABEL "iOS Settings"
++#elif defined(__APPLE__)
++#define KZ_PLAT_LABEL "Mac Settings"
++#else
++#define KZ_PLAT_LABEL "PC"
++#endif
+ static std::string kz_lua(void)
+ {
+     res_list();
+@@ -977,7 +1013,7 @@ static std::string kz_lua(void)
+     std::string L =
+     "if not KZPCROWS then\n"
+     /* each row's widget, kept to grey it out (KZPCDEP) */
+-    " KZPCR = function(i, w) KZPCW[i] = w KZPCB:SetItem(i, 0, w) end\n"
++    " KZPCR = function(i, w) KZPCW[i] = w KZPCB:SetItem(KZPCI, 0, w) KZPCI = KZPCI + 1 end\n"
+     /* The dependent rows greyed out while the setting they depend on makes
+      * them do nothing (the mask: PC settings.Deps). Runs from KZPCROWS and
+      * when the host asks (lua_binding: a setting changed); the Deps write
+@@ -995,30 +1031,48 @@ static std::string kz_lua(void)
+     "  end\n"
+     " end\n"
+     " KZPCROWS = function(b)\n"
+-    "  KZPCB = b KZPCW = {}\n"
++    "  KZPCB = b KZPCW = {} KZPCI = 0\n"
+     "  local p = gGameSystem\n"
+     "  KZPCR(0, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Preset|0.0;1.0;2.0;3.0;4.0|Custom;Original (PS3);Performance;Balanced;Quality', 'Preset'))\n"
++#ifndef KZ_IOS
+     "  KZPCR(1, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Display|0.0;1.0;2.0|Window;Borderless;Fullscreen', 'Display Mode'))\n"
++#endif
+     "  KZPCR(2, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Resolution|" + rv + "|" + rl + "', 'Resolution'))\n"
+     "  KZPCR(3, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Widescreen|true;false|$Conditions.On$;$Conditions.Off$', 'Widescreen'))\n"
+-    "  KZPCR(4, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Aspect|0.0;1.0;2.0;3.0;4.0;5.0|Auto (Window);4:3;16:10;16:9;21:9;32:9', 'Aspect Ratio'))\n"
++    "  KZPCR(4, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Aspect|0.0;1.0;2.0;3.0;4.0;5.0;6.0;7.0;8.0|Auto (Window);4:3;iPad (1.43:1);iPad mini (3:2);16:10;16:9;iPhone (19.5:9);21:9;32:9', 'Aspect Ratio'))\n"
+     "  KZPCR(5, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.FOV|0.0;1.0;2.0;3.0;4.0;5.0;6.0;7.0;8.0;9.0;10.0;11.0|87 (Original);70;75;80;85;90;95;100;105;110;115;120', 'Field of View'))\n"
+     "  KZPCR(6, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.WeaponFOV|0.0;1.0;2.0;3.0;4.0;5.0;6.0;7.0;8.0;9.0;10.0;11.0|87 (Original);70;75;80;85;90;95;100;105;110;115;120', 'Weapon Field of View'))\n"
+     "  KZPCR(7, gMenu:AddAttributeSliderHD(0, 0, 0, 0, 5, 0.5, p, 'PC settings.HUDPosition', 'HUD Position'))\n"
+     "  KZPCR(8, gMenu:AddAttributeSliderHD(0, 0, 0, 0, 5, 0.5, p, 'PC settings.HUDSize', 'HUD Size'))\n"
+     "  KZPCR(9, gMenu:AddAttributeSliderHD(0, 0, 0, 0, 5, 0.5, p, 'PC settings.CrosshairSize', 'Crosshair Size'))\n"
++#ifndef KZ_IOS
+     "  KZPCR(10, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.VSync|0.0;1.0;2.0;3.0|On;Off;Adaptive;FIFO (VRR)', 'V-Sync'))\n"
++#endif
+     "  KZPCR(11, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.FrameRate|0.0;1.0;2.0;3.0;4.0;5.0;6.0|30;60;120;144;165;240;Unlimited', 'Frame Rate Limit'))\n"
++#ifndef KZ_IOS
+     "  KZPCR(12, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Reflex|0.0;1.0;2.0|$Conditions.Off$;$Conditions.On$;On + Boost', '" +
+-        std::string(rsx_vulkan_reflex_available() ? "NVIDIA Reflex" : "NVIDIA Reflex (not available)") + "'))\n"
++        std::string("Apple Game Mode") + "'))\n"
++#endif
+     "  KZPCR(13, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Controllers|0.0;1.0|Any is Player 1;One per Player', 'Controllers'))\n"
+     "  KZPCR(14, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Scale|0.0;1.0;2.0;3.0;4.0|50%;75%;100%;150%;200%', 'Internal Resolution'))\n"
+     "  KZPCR(15, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Anisotropic|0.0;1.0;2.0;3.0;4.0;5.0|Original;Off;2x;4x;8x;16x', 'Anisotropic Filtering'))\n"
++#ifdef KZ_IOS
++    "  KZPCR(16, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Upscaler|0.0;1.0|Bilinear;Apple MetalFX Spatial', 'Upscaling'))\n"
++#else
+     "  KZPCR(16, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Upscaler|0.0;1.0|Bilinear;AMD FSR 1', 'Upscaling'))\n"
++#endif
++#ifndef KZ_IOS
+     "  KZPCR(17, gMenu:AddAttributeSliderHD(0, 0, 0, 0, 5, 0.5, p, 'PC settings.Sharpness', 'FSR Sharpness'))\n"
++#endif
++#ifndef KZ_IOS
+     "  KZPCR(18, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Temporal|0.0;1.0;2.0;3.0;4.0;5.0;6.0;7.0;8.0|"
+         "$Conditions.Off$;" + tl + "', 'Temporal Upscaler'))\n"
+-    "  KZPCR(19, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.AntiAliasing|0.0;1.0|Original (MLAA);$Conditions.Off$', 'Anti-aliasing'))\n"
++#endif
++#ifdef KZ_IOS
++    "  KZPCR(19, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.AntiAliasing|0.0;1.0;2.0;3.0|$Conditions.Off$;FXAA;SMAA-Edge;CAS-AA', 'Anti-aliasing'))\n"
++#else
++    "  KZPCR(19, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.AntiAliasing|0.0;1.0;2.0;3.0|$Conditions.Off$;FXAA;SMAA-Edge;CAS-AA', 'Anti-aliasing'))\n"
++#endif
+     "  KZPCR(20, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.MotionBlur|" + kPct + "', 'Motion Blur'))\n"
+     "  KZPCR(21, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.FilmGrain|" + kPct + "', 'Film Grain'))\n"
+     "  KZPCR(22, gMenu:AddAttributeEditHD(0, 0, 0, 0, p, 'PC settings.Glow|" + kPct + "', 'Glow'))\n"
+@@ -1121,7 +1175,7 @@ static std::string kz_lua(void)
+     "  self.ListBox:SetScrollable(SCROLLING.UPDOWN)\n"
+     "  self.ListBox:SetBackgroundImagesHD('Ingame_background', 'Ingame_background_selected', 'Ingame_background', B.B2.background_x_offset, B.B2.background_y_offset)\n"
+     "  self.ListBox:SetItemHeight(30)\n"
+-    "  self.TITLE = 'PC'\n"
++    "  self.TITLE = '" KZ_PLAT_LABEL "'\n"
+     " end\n"
+     " gScreenPC.Entry = function(self)\n"
+     "  BASE_CLASS.Entry(self)\n"
+@@ -1157,7 +1211,7 @@ static std::string kz_lua(void)
+     "  b:AddTextItem('$PauseMenu.Resume') b:SetItemCookie(0, 0)\n"
+     "  b:AddTextItem('$PauseMenu.Audio') b:SetItemCookie(1, 2)\n"
+     "  b:AddTextItem('$PauseMenu.Controls') b:SetItemCookie(2, 3)\n"
+-    "  b:AddTextItem('PC') b:SetItemCookie(3, 7)\n"
++    "  b:AddTextItem('" KZ_PLAT_LABEL "') b:SetItemCookie(3, 7)\n"
+     "  b:AddTextItem(" + tl::lua_str(tl::words().page) + ") b:SetItemCookie(4, 8)\n"
+     "  b:AddTextItem('$PauseMenu.Restart') b:SetItemCookie(5, 4)\n"
+     "  b:AddTextItem('$PauseMenu.Quit') b:SetItemCookie(6, 5)\n"
+@@ -1200,7 +1254,7 @@ static std::string kz_lua(void)
+     "  gMenu:SetTextFormat(gTypefaces.ItemList, LEFT, CENTER)\n"
+     "  KZPCROWS(gScreenPC.ListBox)\n"
+     "  gHeaderFooter:Show()\n"
+-    "  gHeaderFooter:SetTitle('PC', '')\n"
++    "  gHeaderFooter:SetTitle('" KZ_PLAT_LABEL "', '')\n"
+     "  gHeaderFooter:SetTitleLeftAlign(B.B2.headerfooter_title_align_x)\n"
+     "  gHeaderFooter:SetControlsText('$FrontEnd.LeftRight$  $FrontEnd.UpDown$  $FrontEnd.Back$')\n"
+     " end\n"
+@@ -1227,7 +1281,7 @@ static std::string kz_lua(void)
+     "  if lang then S.Language = gMenu:AddAlignedText(x, y, 512, SUBITEM_VSPACING, '$FrontEnd.Language', 0) y = y - SUBITEM_VSPACING end\n"
+     "  S.Audio = gMenu:AddAlignedText(x, y, 512, SUBITEM_VSPACING, '$FrontEnd.Audio', 0)\n"
+     "  y = y - SUBITEM_VSPACING\n"
+-    "  S.PC = gMenu:AddAlignedText(x, y, 512, SUBITEM_VSPACING, 'PC', 0)\n"
++    "  S.PC = gMenu:AddAlignedText(x, y, 512, SUBITEM_VSPACING, '" KZ_PLAT_LABEL "', 0)\n"
+     "  if lang then S.Language:SetHiddenRect(x, MAIN_HEADER_Y, 512, 40) end\n"
+     "  S.Audio:SetHiddenRect(x, MAIN_HEADER_Y, 512, 40)\n"
+     "  S.PC:SetHiddenRect(x, MAIN_HEADER_Y, 512, 40)\n"
+diff --git a/port/kz1hd/view_aspect.h b/port/kz1hd/view_aspect.h
+index 0a638b2..2e9927d 100644
+--- a/port/kz1hd/view_aspect.h
++++ b/port/kz1hd/view_aspect.h
+@@ -11,8 +11,8 @@
+ #define KZ_VIEW_ASPECT_H
+ #include <string.h>
+ 
+-#define VIEW_ASPECTS 6
+-static const char* const kViewAspect[VIEW_ASPECTS] = { "auto", "4:3", "16:10", "16:9", "21:9", "32:9" };
++#define VIEW_ASPECTS 9
++static const char* const kViewAspect[VIEW_ASPECTS] = { "auto", "4:3", "ipad", "ipad_mini", "16:10", "16:9", "iphone", "21:9", "32:9" };
+ static const float kViewAspectValue[VIEW_ASPECTS] = { 0.0f, 4.0f / 3.0f, 1.6f, 16.0f / 9.0f, 21.0f / 9.0f, 32.0f / 9.0f };
+ 
+ /* The row of a setting's value; 0 (auto) for anything else */

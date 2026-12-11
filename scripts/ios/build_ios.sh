@@ -137,6 +137,15 @@ if os.path.isfile(pcopt):
     open(pcopt, "w").write(s)
 IOS_PATCH_EOF
 
+
+echo "==> Applying iOS MetalFX, AA, Glow & Settings patches..."
+if [ -f "$ROOT/patches/ios/01-kz1hd-ios-metal-backend.patch" ] && ! grep -q "kz_ios_run_metalfx" "$UPSTREAM/work/ps3recomp-patched/libs/video/rsx_metal_backend.m"; then
+    patch --batch -p0 -i "$ROOT/patches/ios/01-kz1hd-ios-metal-backend.patch" "$UPSTREAM/work/ps3recomp-patched/libs/video/rsx_metal_backend.m" || true
+fi
+if [ -s "$ROOT/patches/ios/02-kz1hd-ios-options-aspect.patch" ] && ! grep -q "SMAA-Edge" "$UPSTREAM/port/kz1hd/pcoptions.cpp"; then
+    (cd "$UPSTREAM" && patch --batch -p1 -i "$ROOT/patches/ios/02-kz1hd-ios-options-aspect.patch") || true
+fi
+
 echo "==> Configuring CMake for iOS (arm64 + Apple Metal + MetalFX + ThinLTO)..."
 cmake -S "$UPSTREAM/port/kz1hd" -B "$IOS_BUILD" -G Ninja \
     -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.4 -DCMAKE_BUILD_TYPE=Release \
