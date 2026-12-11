@@ -1,4 +1,4 @@
-# iKillZone HD — Native Recompilation of Killzone HD for macOS & iOS
+# iKillzone HD — Native Recompilation of Killzone HD for macOS & iOS
 
 **iKillZone HD** is an unofficial native static recompilation port of **Killzone HD** (PS3 — `NPEA00418` EU / `NPUA80856` US) targeting **Apple Silicon (ARM64)** on **macOS** and **iOS / iPadOS**, rendered natively via **Apple Metal**.
 
