@@ -13,7 +13,21 @@ This guide covers cross-compiling **iKillZone HD** on macOS for **iOS and iPadOS
 
 ---
 
-## 2. Build the iOS App & `.ipa` Package
+## 2. Preparing Your Game Files (PS3 Dump / RPCS3)
+
+Because this repository contains **zero copyrighted game files**, you must dump and decrypt your own legal copy of **Killzone HD** (`NPEA00418` EU or `NPUA80856` US):
+
+1. **Extract & Decrypt via RPCS3 (Recommended)**:
+   - Install your PSN `.pkg` + `.rap` license (or Blu-ray disc dump) into **RPCS3** on macOS/PC so RPCS3 decrypts `EBOOT.BIN` and `data_ps3.psarc` cleanly using your `.rap` license.
+   - Alternatively, follow the full CLI decryption instructions in [`BUILD.md`](BUILD.md) (`scetool` / `make_npdata` with full PSN license key derivation — **note:** an improperly decrypted `data_psarc.psarc` will leave menu text and `.avi` movies encrypted).
+2. **Required Files for iOS**:
+   - Decrypted `EBOOT.elf` (converted from decrypted `EBOOT.BIN` via `scetool -d EBOOT.BIN EBOOT.elf`)
+   - Decrypted `data_ps3.psarc`
+   - Optional (for trophies & title metadata): `PS3_GAME/PARAM.SFO` and `PS3_GAME/TROPDIR/`
+
+---
+
+## 3. Build the iOS App & `.ipa` Package
 
 Run the automated iOS build script from this repository:
 
@@ -36,7 +50,7 @@ chmod +x scripts/ios/build_ios.sh
 
 ---
 
-## 3. Sideloading & Copying Game Files to iPad / iPhone
+## 4. Sideloading & Copying Game Files to iPad / iPhone
 
 1. **Install `iKillzone_HD_lite.ipa`**:
    - Sideload `~/project-vekta/work/build-ios/iKillzone_HD_lite.ipa` onto your iPhone or iPad using **AltStore**, **SideStore**, **Sideloadly**, or **Xcode Devices & Simulators** (with a free or paid Apple Developer signing certificate).
@@ -50,7 +64,7 @@ chmod +x scripts/ios/build_ios.sh
 
 ---
 
-## 4. Touch Controls & Recommended iPad/iPhone Settings
+## 5. Touch Controls & Recommended iPad/iPhone Settings
 
 ### Multi-Touch HUD & Controls
 - **Left Half of Screen**: Floating virtual analog stick for movement. Pushing forward (`ny < -0.78`) for `0.5s` locks **Auto-Sprint (`L3`)** until pulled back.
