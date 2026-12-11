@@ -5,6 +5,13 @@
 This project is not an emulator and not a ground-up rewrite: the original PowerPC (PPU) and Synergistic Processing Unit (SPU) machine code from *Killzone HD* is statically lifted into C++ ahead of time and compiled into a native ARM64 Mach-O binary backed by Apple Metal, MetalFX, SDL2, and FFmpeg.
 
 > **Bring Your Own Game — Legal Notice:** This repository contains **zero copyrighted game assets, binaries, firmware, cryptographic keys, or decryption tools**. You must provide your own legally dumped copy of *Killzone HD*.
+>
+> <p align="center">
+  <a href="https://ko-fi.com/wahadinho" target="_blank">
+    <img src="https://ko-fi.com" height="50" alt="Buy Me a Sandwich at ko-fi.com" />
+  </a>
+</p>
+
 
 ---
 
