@@ -624,14 +624,14 @@ static UIImage *KZBulletIconImage(CGFloat sz) {
     self.view.backgroundColor = [UIColor blackColor];
     _metalHostView = [[KZMetalHostView alloc] initWithFrame:self.view.bounds];
     _metalHostView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    _metalHostView.contentScaleFactor = [UIScreen mainScreen].nativeScale;
+    _metalHostView.contentScaleFactor = MIN([UIScreen mainScreen].nativeScale, 2.0);
     [self.view addSubview:_metalHostView];
 
     _touchOverlay = [[KZTouchOverlayView alloc] initWithFrame:self.view.bounds];
     _touchOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:_touchOverlay];
 
-    CGFloat scale = [UIScreen mainScreen].nativeScale;
+    CGFloat scale = MIN([UIScreen mainScreen].nativeScale, 2.0);
     uint32_t rawW = (uint32_t)(self.view.bounds.size.width * scale);
     uint32_t rawH = (uint32_t)(self.view.bounds.size.height * scale);
     uint32_t pxW = rawW > rawH ? rawW : rawH;
@@ -645,7 +645,7 @@ static UIImage *KZBulletIconImage(CGFloat sz) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    CGFloat scale = [UIScreen mainScreen].nativeScale;
+    CGFloat scale = MIN([UIScreen mainScreen].nativeScale, 2.0);
     uint32_t rawW = (uint32_t)(self.view.bounds.size.width * scale);
     uint32_t rawH = (uint32_t)(self.view.bounds.size.height * scale);
     uint32_t pxW = rawW > rawH ? rawW : rawH;
