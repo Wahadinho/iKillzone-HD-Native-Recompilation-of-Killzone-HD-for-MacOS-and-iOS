@@ -172,9 +172,17 @@ if [ -f "$UPSTREAM/logo.png" ] && [ -d "$APP_DIR" ]; then
     sips -z 1024 1024 "$UPSTREAM/logo.png" --out "$APP_DIR/AppIcon1024x1024.png" >/dev/null
 fi
 
-echo "==> Packaging iKillzone_HD_lite.ipa..."
-rm -rf "$IOS_BUILD/Payload" "$IOS_BUILD/iKillzone_HD_lite.ipa"
+GAME_DIR="${2:-}"
+IPA_NAME="iKillzone_HD_lite.ipa"
+if [ -n "$GAME_DIR" ] && [ -d "$GAME_DIR" ]; then
+    echo "==> Embedding user PS3_GAME assets into local app bundle..."
+    rsync -a "$GAME_DIR/" "$APP_DIR/PS3_GAME/"
+    IPA_NAME="iKillzone_HD_full.ipa"
+fi
+
+echo "==> Packaging $IPA_NAME..."
+rm -rf "$IOS_BUILD/Payload" "$IOS_BUILD/$IPA_NAME"
 mkdir -p "$IOS_BUILD/Payload"
 cp -R "$APP_DIR" "$IOS_BUILD/Payload/"
-(cd "$IOS_BUILD" && zip -qry "iKillzone_HD_lite.ipa" Payload)
-echo "==> Success! Output IPA: $IOS_BUILD/iKillzone_HD_lite.ipa"
+(cd "$IOS_BUILD" && zip -qry "$IPA_NAME" Payload)
+echo "==> Success! Output IPA: $IOS_BUILD/$IPA_NAME"

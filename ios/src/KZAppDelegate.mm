@@ -69,6 +69,24 @@ static void kz_start_game_on_vc(KZMetalViewController *rootVC) {
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:usrDir withIntermediateDirectories:YES attributes:nil error:nil];
 
+    NSString *bundledGame = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"PS3_GAME"];
+    NSString *bundledUsr  = [bundledGame stringByAppendingPathComponent:@"USRDIR"];
+    if ((![fm fileExistsAtPath:eboot] || ![fm fileExistsAtPath:psarc]) && [fm fileExistsAtPath:bundledUsr]) {
+        NSDirectoryEnumerator *en = [fm enumeratorAtPath:bundledGame];
+        NSString *rel = nil;
+        while ((rel = [en nextObject])) {
+            NSString *srcItem = [bundledGame stringByAppendingPathComponent:rel];
+            NSString *dstItem = [[docsDir stringByAppendingPathComponent:@"PS3_GAME"] stringByAppendingPathComponent:rel];
+            BOOL isDir = NO;
+            [fm fileExistsAtPath:srcItem isDirectory:&isDir];
+            if (isDir) {
+                [fm createDirectoryAtPath:dstItem withIntermediateDirectories:YES attributes:nil error:nil];
+            } else if (![fm fileExistsAtPath:dstItem]) {
+                [fm copyItemAtPath:srcItem toPath:dstItem error:nil];
+            }
+        }
+    }
+
     if (![fm fileExistsAtPath:eboot] || ![fm fileExistsAtPath:psarc]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [rootVC showMissingFilesAlert:docsDir];
